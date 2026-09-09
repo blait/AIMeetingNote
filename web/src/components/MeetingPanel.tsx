@@ -226,7 +226,7 @@ export function MeetingPanel({ meeting, showOwner, onChanged, onClose }: Props) 
           전사문
         </button>
         <button
-          className="ghost"
+          className="ghost small"
           disabled={tab === 'note' ? note === undefined : transcript === undefined}
           onClick={() => {
             const text = tab === 'note' ? note : transcript;
@@ -236,12 +236,13 @@ export function MeetingPanel({ meeting, showOwner, onChanged, onClose }: Props) 
         >
           복사
         </button>
-        <button className="ghost" onClick={() => setEditing((v) => !v)}>
-          일정 편집
+        <span className="spacer" />
+        <button className="ghost small" onClick={() => setEditing((v) => !v)}>
+          편집
         </button>
         {meeting.status === 'DONE' && (
           <button
-            className="ghost"
+            className="ghost small"
             disabled={busy}
             onClick={() =>
               void run(async () => {
@@ -254,7 +255,7 @@ export function MeetingPanel({ meeting, showOwner, onChanged, onClose }: Props) 
           </button>
         )}
         <button
-          className="ghost danger"
+          className="ghost small danger"
           disabled={busy}
           onClick={() => {
             if (!window.confirm('이 회의를 캘린더에서 삭제할까요?')) return;

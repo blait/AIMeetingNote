@@ -236,6 +236,7 @@ export function CaptureBar({ anchorDay, onCreated, onRecordingStored }: Props) {
             <span className="rec-time">{formatElapsed(elapsed)}</span>
             {phase === 'recording' ? (
               <button
+                className="ghost small"
                 onClick={() => {
                   recorder.current?.pause();
                   setPhase('paused');
@@ -245,6 +246,7 @@ export function CaptureBar({ anchorDay, onCreated, onRecordingStored }: Props) {
               </button>
             ) : (
               <button
+                className="ghost small"
                 onClick={() => {
                   recorder.current?.resume();
                   setPhase('recording');
@@ -253,13 +255,13 @@ export function CaptureBar({ anchorDay, onCreated, onRecordingStored }: Props) {
                 계속
               </button>
             )}
-            <button className="primary" onClick={() => void finishRecording()}>
-              녹음 종료 후 전사
+            <button className="primary small" onClick={() => void finishRecording()}>
+              종료 후 전사
             </button>
             <button
-              className="ghost"
+              className="ghost small"
               onClick={stopWithoutUploading}
-              title="녹음을 멈추고 목록에 보관합니다 (삭제하지 않음)"
+              title="녹음을 멈추고 보관합니다 (삭제하지 않음)"
             >
               중단
             </button>
@@ -276,12 +278,14 @@ export function CaptureBar({ anchorDay, onCreated, onRecordingStored }: Props) {
                 ● 녹음 시작
               </button>
             ) : (
-              <span className="muted" title="HTTPS와 MediaRecorder 지원이 필요합니다">
+              <span className="hint" title="HTTPS와 MediaRecorder 지원이 필요합니다">
                 이 브라우저에서는 녹음을 쓸 수 없습니다
               </span>
             )}
-            <button onClick={() => fileInput.current?.click()}>파일 업로드</button>
-            <span className="muted">또는 여기로 끌어다 놓기</span>
+            <button className="ghost" onClick={() => fileInput.current?.click()}>
+              파일 업로드
+            </button>
+            <span className="hint">끌어다 놓기도 됩니다</span>
           </>
         )}
 
@@ -314,9 +318,9 @@ export function CaptureBar({ anchorDay, onCreated, onRecordingStored }: Props) {
               required
             />
           </label>
-          <p className="muted cf-hint">
-            길이는 파일에서 자동으로 읽어 종료 시각을 계산합니다. 아이폰 음성 메모처럼 녹음 시각이
-            파일에 들어 있으면 그 값을 우선 사용합니다.
+          <p className="cf-hint">
+            길이는 파일에서 읽어 종료 시각을 계산합니다. 녹음 시각이 파일에 들어 있으면
+            (아이폰 음성 메모 등) 그 값을 우선합니다.
           </p>
 
           <label>

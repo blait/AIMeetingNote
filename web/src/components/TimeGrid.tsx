@@ -5,7 +5,7 @@
  * Blocks are absolutely positioned within each day column; overlapping meetings
  * are laid out side by side so neither is hidden.
  */
-import { useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import type { MeetingSummary } from '../api';
 import { DAY_MS, dayStartUtc, kstDayKey, kstTime, minutesIntoDay } from '../time';
 import type { DayCell } from '../time';
@@ -13,6 +13,11 @@ import { StatusBadge } from './StatusBadge';
 
 /** Pixels per hour. Tall enough that a 30-minute meeting is still readable. */
 const HOUR_PX = 48;
+/**
+ * Where the grid scrolls to on open. Showing midnight wastes the whole viewport
+ * on hours nobody holds meetings in.
+ */
+const FIRST_USEFUL_HOUR = 8;
 /** Blocks shorter than this get padded so the title stays legible. */
 const MIN_BLOCK_MIN = 24;
 
@@ -108,6 +113,22 @@ export function TimeGrid({ days, meetings, selectedId, onSelect }: Props) {
   const nowMin = minutesIntoDay(new Date().toISOString());
   const todayKey = kstDayKey(Date.now());
 
+  const bodyRef = useRef<HTMLDivElement>(null);
+
+  // Scroll to the earliest meeting on screen, or to working hours when the day
+  // is empty — never to 00:00.
+  const earliestMin = useMemo(() => {
+    const mins = meetings.map((m) => minutesIntoDay(m.startUtc));
+    return mins.length ? Math.min(...mins) : FIRST_USEFUL_HOUR * 60;
+  }, [meetings]);
+
+  useEffect(() => {
+    const body = bodyRef.current;
+    if (!body) return;
+    // A little padding above, so the first meeting is not flush to the edge.
+    body.scrollTop = Math.max(0, ((earliestMin - 30) / 60) * HOUR_PX);
+  }, [earliestMin, days.length]);
+
   return (
     <div className={`timegrid ${days.length === 1 ? 'single' : ''}`}>
       <div className="tg-head">
@@ -120,7 +141,8 @@ export function TimeGrid({ days, meetings, selectedId, onSelect }: Props) {
         ))}
       </div>
 
-      <div className="tg-body" style={{ height: `${24 * HOUR_PX}px` }}>
+      <div className="tg-body" ref={bodyRef}>
+        <div className="tg-inner" style={{ height: `${24 * HOUR_PX}px` }}>
         <div className="tg-gutter">
           {Array.from({ length: 24 }, (_, h) => (
             <div key={h} className="tg-hour-label" style={{ height: `${HOUR_PX}px` }}>
@@ -165,6 +187,7 @@ export function TimeGrid({ days, meetings, selectedId, onSelect }: Props) {
             </div>
           );
         })}
+        </div>
       </div>
     </div>
   );

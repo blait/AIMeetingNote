@@ -3,10 +3,11 @@ import { useAuth } from 'react-oidc-context';
 import { api, setTokenProvider } from './api';
 import type { MeetingSummary, Session } from './api';
 import type { AppConfig } from './config';
-import { kstDateTime, kstToday, monthDays, rangeFor, rangeLabel, shift, weekDays } from './time';
+import { kstDayKey, kstToday, monthDays, rangeFor, rangeLabel, shift, weekDays } from './time';
 import type { ViewMode } from './time';
 import { MonthGrid } from './components/MonthGrid';
 import { TimeGrid } from './components/TimeGrid';
+import { MeetingList } from './components/MeetingList';
 import { MeetingPanel } from './components/MeetingPanel';
 import { CaptureBar } from './components/CaptureBar';
 import { PendingRecordings } from './components/PendingRecordings';
@@ -15,39 +16,43 @@ import { isTerminal } from './components/StatusBadge';
 
 const VIEW_LABELS: Record<ViewMode, string> = { day: '일', week: '주', month: '월' };
 
+/** How far back the list reaches. Wide enough that "recent" is always populated. */
+const LIST_WINDOW_DAYS = 180;
+
 export function App({ config }: { config: AppConfig }) {
   const auth = useAuth();
-  const [mode, setMode] = useState<ViewMode>('week');
-  const [anchorDay, setAnchorDay] = useState(kstToday);
+
   const [meetings, setMeetings] = useState<MeetingSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string>();
-  const [error, setError] = useState<string>();
-  const [loading, setLoading] = useState(false);
+  const [query, setQuery] = useState('');
   const [session, setSession] = useState<Session>();
-  const [showAdmin, setShowAdmin] = useState(false);
-  // Bumped whenever the local recording store changes, to re-read it.
+  const [error, setError] = useState<string>();
+  const [loading, setLoading] = useState(true);
   const [recordingsKey, setRecordingsKey] = useState(0);
-  // Collapsing the calendar gives the note and transcript the full width.
-  const [calendarCollapsed, setCalendarCollapsed] = useState(
-    () => localStorage.getItem('calendarCollapsed') === '1',
-  );
+  const [showAdmin, setShowAdmin] = useState(false);
+  const [showMenu, setShowMenu] = useState(false);
 
-  useEffect(() => {
-    localStorage.setItem('calendarCollapsed', calendarCollapsed ? '1' : '0');
-  }, [calendarCollapsed]);
+  // The calendar is a date picker, opened when wanted, not the default surface:
+  // the common task is reading the note of a meeting that just finished.
+  const [showCalendar, setShowCalendar] = useState(false);
+  const [mode, setMode] = useState<ViewMode>('week');
+  const [anchorDay, setAnchorDay] = useState(kstToday);
 
   // The API client reads the token through this, so it always gets a fresh one.
   useEffect(() => {
     setTokenProvider(() => auth.user?.id_token);
   }, [auth.user]);
 
-  const range = useMemo(() => rangeFor(mode, anchorDay), [mode, anchorDay]);
-
   const refresh = useCallback(async () => {
     if (!auth.isAuthenticated) return;
-    setLoading(true);
     try {
-      const { meetings: list } = await api.meetings(range.fromUtc, range.toUtc);
+      const now = Date.now();
+      const dayMs = 24 * 60 * 60 * 1000;
+      const { meetings: list } = await api.meetings(
+        new Date(now - LIST_WINDOW_DAYS * dayMs).toISOString(),
+        // A little into the future, so a meeting timed later today still shows.
+        new Date(now + 7 * dayMs).toISOString(),
+      );
       setMeetings(list);
       setError(undefined);
     } catch (err) {
@@ -55,41 +60,63 @@ export function App({ config }: { config: AppConfig }) {
     } finally {
       setLoading(false);
     }
-  }, [auth.isAuthenticated, range.fromUtc, range.toUtc]);
+  }, [auth.isAuthenticated]);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
 
-  // Identity and permissions drive what the header offers.
   useEffect(() => {
     if (!auth.isAuthenticated) return;
-    void api
-      .session()
-      .then(setSession)
-      .catch((err) => setError((err as Error).message));
+    void api.session().then(setSession).catch(() => undefined);
   }, [auth.isAuthenticated]);
 
   // Poll only while something is still processing, then stop.
   const hasActiveWork = useMemo(() => meetings.some((m) => !isTerminal(m.status)), [meetings]);
-
   useEffect(() => {
     if (!hasActiveWork) return;
-    const timer = setInterval(() => void refresh(), 10_000);
+    const timer = setInterval(() => void refresh(), 8_000);
     return () => clearInterval(timer);
   }, [hasActiveWork, refresh]);
+
+  const sorted = useMemo(
+    () => [...meetings].sort((a, b) => b.startUtc.localeCompare(a.startUtc)),
+    [meetings],
+  );
+
+  // Open on the newest note: nothing should have to be clicked to see the
+  // meeting that just finished.
+  useEffect(() => {
+    if (selectedId || sorted.length === 0) return;
+    setSelectedId(sorted[0]!.meetingId);
+  }, [sorted, selectedId]);
 
   const selected = useMemo(
     () => meetings.find((m) => m.meetingId === selectedId),
     [meetings, selectedId],
   );
 
-  const days = useMemo(() => {
+  const calendarDays = useMemo(() => {
     if (mode === 'week') return weekDays(anchorDay);
     if (mode === 'day') return weekDays(anchorDay).filter((d) => d.key === anchorDay);
     const [y, m] = anchorDay.split('-').map(Number);
     return monthDays(y!, m!);
   }, [mode, anchorDay]);
+
+  /** Meetings inside the calendar's visible range. */
+  const calendarMeetings = useMemo(() => {
+    const { fromUtc, toUtc } = rangeFor(mode, anchorDay);
+    return meetings.filter((m) => m.startUtc >= fromUtc && m.startUtc < toUtc);
+  }, [meetings, mode, anchorDay]);
+
+  /**
+   * Opens the calendar on the newest meeting rather than today, so it never
+   * appears as an empty grid when the recent meetings are from last week.
+   */
+  function openCalendar() {
+    if (sorted.length > 0) setAnchorDay(kstDayKey(sorted[0]!.startUtc));
+    setShowCalendar(true);
+  }
 
   if (auth.isLoading) return <div className="center">로그인 확인 중…</div>;
 
@@ -97,17 +124,20 @@ export function App({ config }: { config: AppConfig }) {
     return (
       <div className="center">
         <p>인증 오류: {auth.error.message}</p>
-        <button onClick={() => void auth.signinRedirect()}>다시 로그인</button>
+        <button className="primary" onClick={() => void auth.signinRedirect()}>
+          다시 로그인
+        </button>
       </div>
     );
   }
 
   if (!auth.isAuthenticated) {
     return (
-      <div className="center">
+      <div className="center landing">
+        <div className="logo big">📝</div>
         <h1>미팅 노트</h1>
-        <p className="muted">회의를 녹음하거나 녹음 파일을 올리면 전사와 미팅노트를 만들어 캘린더에 담습니다.</p>
-        <button className="primary" onClick={() => void auth.signinRedirect()}>
+        <p className="muted">회의를 녹음하면 전사하고 미팅노트를 만들어 드립니다.</p>
+        <button className="primary big" onClick={() => void auth.signinRedirect()}>
           로그인
         </button>
       </div>
@@ -117,127 +147,151 @@ export function App({ config }: { config: AppConfig }) {
   return (
     <div className="app">
       <header className="topbar">
-        <div className="nav">
-          <button onClick={() => setAnchorDay(shift(mode, anchorDay, -1))} aria-label="이전">
-            ‹
-          </button>
-          <h1>{rangeLabel(mode, anchorDay)}</h1>
-          <button onClick={() => setAnchorDay(shift(mode, anchorDay, 1))} aria-label="다음">
-            ›
-          </button>
-          <button className="ghost" onClick={() => setAnchorDay(kstToday())}>
-            오늘
-          </button>
-          {loading && <span className="muted">불러오는 중…</span>}
+        <div className="brand">
+          <span className="logo">📝</span>
+          <strong>미팅 노트</strong>
         </div>
 
-        <div className="actions">
-          {session && (
-            <span
-              className="muted team-label"
-              title={
-                session.isPersonal
-                  ? '팀에 속해 있지 않아 올린 회의는 나만 볼 수 있습니다'
-                  : `${session.teams.join(', ')} 팀과 공유됩니다`
-              }
+        {/* Recording is the one action worth emphasising, so it sits in the header. */}
+        <CaptureBar
+          anchorDay={anchorDay}
+          onCreated={() => {
+            // Let the newly created meeting become the selection.
+            setSelectedId(undefined);
+            void refresh();
+          }}
+          onRecordingStored={() => setRecordingsKey((k) => k + 1)}
+        />
+
+        <div className="topbar-right">
+          <button
+            className={`ghost ${showCalendar ? 'on' : ''}`}
+            onClick={() => (showCalendar ? setShowCalendar(false) : openCalendar())}
+            title="날짜로 찾아보기"
+          >
+            캘린더
+          </button>
+
+          {/* Secondary actions live behind a menu so they do not compete. */}
+          <div className="menu-wrap">
+            <button
+              className="ghost icon"
+              onClick={() => setShowMenu((v) => !v)}
+              aria-label="메뉴"
+              aria-expanded={showMenu}
             >
-              {session.isPersonal ? '개인' : session.teams.join(', ')}
-            </span>
-          )}
-          {session?.isAdmin && (
-            <button className={showAdmin ? 'on' : ''} onClick={() => setShowAdmin((v) => !v)}>
-              사용자 관리
+              ⋯
             </button>
-          )}
-          <div className="viewswitch">
-            {(['day', 'week', 'month'] as ViewMode[]).map((m) => (
-              <button key={m} className={mode === m ? 'on' : ''} onClick={() => setMode(m)}>
-                {VIEW_LABELS[m]}
-              </button>
-            ))}
+            {showMenu && (
+              <>
+                <div className="menu-backdrop" onClick={() => setShowMenu(false)} />
+                <div className="menu">
+                  <div className="menu-user">
+                    <strong>{session?.email ?? ''}</strong>
+                    <span className="muted small">
+                      {session?.isPersonal
+                        ? '개인 · 공유되지 않음'
+                        : `${session?.teams.join(', ')} 팀과 공유`}
+                    </span>
+                  </div>
+                  {session?.isAdmin && (
+                    <button
+                      onClick={() => {
+                        setShowAdmin(true);
+                        setShowMenu(false);
+                      }}
+                    >
+                      사용자 관리
+                    </button>
+                  )}
+                  <button
+                    onClick={() => {
+                      // Cognito's discovery document omits end_session_endpoint,
+                      // so signoutRedirect() can fail; redirect to /logout.
+                      void auth.removeUser();
+                      const url = new URL(`${config.cognitoDomain}/logout`);
+                      url.searchParams.set('client_id', config.clientId);
+                      url.searchParams.set('logout_uri', config.redirectUri);
+                      window.location.href = url.toString();
+                    }}
+                  >
+                    로그아웃
+                  </button>
+                </div>
+              </>
+            )}
           </div>
-          <button
-            className="ghost"
-            onClick={() => setCalendarCollapsed((v) => !v)}
-            title={calendarCollapsed ? '캘린더 펼치기' : '캘린더 접기 — 노트를 넓게 봅니다'}
-          >
-            {calendarCollapsed ? '캘린더 펼치기 ›' : '‹ 캘린더 접기'}
-          </button>
-          <button
-            className="ghost"
-            onClick={() => {
-              // Cognito's discovery document omits end_session_endpoint, so
-              // signoutRedirect() can fail. Redirect to /logout directly.
-              void auth.removeUser();
-              const url = new URL(`${config.cognitoDomain}/logout`);
-              url.searchParams.set('client_id', config.clientId);
-              url.searchParams.set('logout_uri', config.redirectUri);
-              window.location.href = url.toString();
-            }}
-          >
-            로그아웃
-          </button>
         </div>
       </header>
 
       {error && <div className="alert error">{error}</div>}
 
-      <CaptureBar
-        anchorDay={anchorDay}
-        onCreated={refresh}
-        onRecordingStored={() => setRecordingsKey((k) => k + 1)}
-      />
-
-      {/* Anything recorded but not yet uploaded, so a dropped connection is visible. */}
       <PendingRecordings
         reloadKey={recordingsKey}
         onUploaded={() => {
           setRecordingsKey((k) => k + 1);
+          setSelectedId(undefined);
           void refresh();
         }}
       />
 
-      <main className={`main ${calendarCollapsed ? 'collapsed' : ''}`}>
-        {calendarCollapsed ? null : mode === 'month' ? (
-          <MonthGrid
-            days={days}
-            meetings={meetings}
-            selectedId={selectedId}
-            onSelect={(m) => setSelectedId(m.meetingId)}
-            onOpenDay={(dayKey) => {
-              setAnchorDay(dayKey);
-              setMode('day');
-            }}
-          />
-        ) : (
-          <TimeGrid
-            days={days}
-            meetings={meetings}
-            selectedId={selectedId}
-            onSelect={(m) => setSelectedId(m.meetingId)}
-          />
-        )}
-
-        {calendarCollapsed && (
-          <div className="collapsed-list">
-            <h3>{rangeLabel(mode, anchorDay)} · {meetings.length}건</h3>
-            {meetings.map((m) => (
-              <button
-                key={m.meetingId}
-                className={`chip s-${m.status.toLowerCase()} ${
-                  selectedId === m.meetingId ? 'sel' : ''
-                }`}
-                onClick={() => setSelectedId(m.meetingId)}
-              >
-                <span className="chip-time">{kstDateTime(m.startUtc)}</span>
-                <span className="chip-title">{m.title ?? '(제목 생성 중)'}</span>
-              </button>
-            ))}
-            {meetings.length === 0 && <p className="muted">이 기간에는 회의가 없습니다.</p>}
+      {showCalendar && (
+        <section className="calendar-drawer">
+          <div className="cd-head">
+            <button className="ghost icon" onClick={() => setAnchorDay(shift(mode, anchorDay, -1))} aria-label="이전">
+              ‹
+            </button>
+            <strong>{rangeLabel(mode, anchorDay)}</strong>
+            <button className="ghost icon" onClick={() => setAnchorDay(shift(mode, anchorDay, 1))} aria-label="다음">
+              ›
+            </button>
+            <button className="ghost small" onClick={() => setAnchorDay(kstToday())}>
+              오늘
+            </button>
+            <div className="viewswitch">
+              {(['day', 'week', 'month'] as ViewMode[]).map((m) => (
+                <button key={m} className={mode === m ? 'on' : ''} onClick={() => setMode(m)}>
+                  {VIEW_LABELS[m]}
+                </button>
+              ))}
+            </div>
+            <button className="ghost small cd-close" onClick={() => setShowCalendar(false)}>
+              닫기
+            </button>
           </div>
-        )}
 
-        <aside className="side">
+          {mode === 'month' ? (
+            <MonthGrid
+              days={calendarDays}
+              meetings={calendarMeetings}
+              selectedId={selectedId}
+              onSelect={(m) => setSelectedId(m.meetingId)}
+              onOpenDay={(dayKey) => {
+                setAnchorDay(dayKey);
+                setMode('day');
+              }}
+            />
+          ) : (
+            <TimeGrid
+              days={calendarDays}
+              meetings={calendarMeetings}
+              selectedId={selectedId}
+              onSelect={(m) => setSelectedId(m.meetingId)}
+            />
+          )}
+        </section>
+      )}
+
+      <main className="main">
+        <MeetingList
+          meetings={meetings}
+          selectedId={selectedId}
+          query={query}
+          onQueryChange={setQuery}
+          onSelect={(m) => setSelectedId(m.meetingId)}
+        />
+
+        <section className="reader">
           {showAdmin && session?.isAdmin ? (
             <AdminPanel
               currentEmail={session.email}
@@ -251,19 +305,21 @@ export function App({ config }: { config: AppConfig }) {
               onChanged={refresh}
               onClose={() => setSelectedId(undefined)}
             />
+          ) : loading ? (
+            <div className="empty">불러오는 중…</div>
           ) : (
-            <div className="panel">
+            <div className="empty">
+              <h2>첫 회의를 기록해 보세요</h2>
               <p className="muted">
-                일정을 클릭하면 전사문과 미팅노트를 볼 수 있습니다.
+                위의 <strong>녹음 시작</strong>을 누르면 회의를 녹음하고, 끝나면 전사문과
+                미팅노트를 자동으로 만들어 드립니다.
               </p>
-              {meetings.length === 0 && (
-                <p className="muted">
-                  이 기간에는 회의가 없습니다. 위에서 녹음을 시작하거나 파일을 올려 보세요.
-                </p>
-              )}
+              <p className="muted small">
+                이미 녹음한 파일이 있다면 <strong>파일 업로드</strong>를 쓰세요.
+              </p>
             </div>
           )}
-        </aside>
+        </section>
       </main>
     </div>
   );

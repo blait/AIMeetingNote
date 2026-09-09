@@ -29,6 +29,13 @@ interface Props {
   onUploaded: () => void;
 }
 
+/** KB below a megabyte, so a short clip does not read as "0.0 MB". */
+function formatBytes(bytes: number): string {
+  return bytes < 1024 * 1024
+    ? `${Math.round(bytes / 1024)} KB`
+    : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
 function filenameFor(session: RecordingSession): string {
   const stamp = toLocalInputValue(session.startedAtUtc).replace(/[-:T]/g, '').slice(0, 12);
   return `recording-${stamp}.${extensionFor(session.mimeType)}`;
@@ -46,8 +53,15 @@ export function PendingRecordings({ reloadKey, onUploaded }: Props) {
       const withSize = await Promise.all(
         sessions.map(async (s) => ({ ...s, bytes: await sessionSize(s.id) })),
       );
-      // A zero-byte session holds no audio and would only be noise.
-      setRows(withSize.filter((r) => r.bytes > 0));
+      // Below this there is no recoverable audio — a stray tap on record, not a
+      // meeting. Showing it would be alarming for no reason.
+      const MIN_USEFUL_BYTES = 2048;
+      const useful = withSize.filter((r) => r.bytes >= MIN_USEFUL_BYTES);
+      // Silently drop the empty ones so they do not accumulate.
+      for (const row of withSize) {
+        if (row.bytes < MIN_USEFUL_BYTES) void deleteSession(row.id).catch(() => undefined);
+      }
+      setRows(useful);
     } catch (err) {
       setError((err as Error).message);
     }
@@ -108,8 +122,8 @@ export function PendingRecordings({ reloadKey, onUploaded }: Props) {
   }
 
   async function discard(row: Row) {
-    const mb = (row.bytes / 1024 / 1024).toFixed(1);
-    if (!window.confirm(`이 녹음(${mb} MB)을 완전히 삭제할까요? 복구할 수 없습니다.`)) return;
+    if (!window.confirm(`이 녹음(${formatBytes(row.bytes)})을 완전히 삭제할까요? 복구할 수 없습니다.`))
+      return;
     await deleteSession(row.id);
     await load();
   }
@@ -132,7 +146,7 @@ export function PendingRecordings({ reloadKey, onUploaded }: Props) {
           <div className="pr-info">
             <strong>{kstDateTime(row.startedAtUtc)}</strong>
             <span className="muted small">
-              {formatElapsed(row.durationSec)} · {(row.bytes / 1024 / 1024).toFixed(1)} MB
+              {formatElapsed(row.durationSec)} · {formatBytes(row.bytes)}
               {row.state === 'recording' && ' · 녹음 중 중단됨'}
             </span>
             {row.lastError && <span className="pr-error">업로드 실패: {row.lastError}</span>}
