@@ -1,11 +1,21 @@
 /**
  * In-browser recording via MediaRecorder.
  *
+ * Chunks are written to IndexedDB as they arrive rather than accumulated in
+ * memory. That is the difference between "the tab died and the meeting is gone"
+ * and "reopen the page and the recording is still there".
+ *
  * Container choice matters downstream: Chrome and Firefox produce `webm`, Safari
  * produces `mp4`. Both are Transcribe formats, but neither is `m4a`, so the
  * server derives the format from the mime type reported here rather than
  * assuming one.
  */
+import {
+  appendChunk,
+  createSession,
+  requestPersistentStorage,
+  updateSession,
+} from './recordingStore';
 
 /** Preference order: Opus in WebM is the best-supported combination. */
 const CANDIDATE_TYPES = [
@@ -14,6 +24,12 @@ const CANDIDATE_TYPES = [
   'audio/mp4', // Safari
   'audio/ogg;codecs=opus',
 ];
+
+/**
+ * How often MediaRecorder hands over data. Five seconds bounds worst-case loss
+ * to the last five seconds while keeping writes infrequent.
+ */
+const TIMESLICE_MS = 5000;
 
 export function isRecordingSupported(): boolean {
   return (
@@ -37,29 +53,22 @@ export function extensionFor(mimeType: string): string {
   return 'webm';
 }
 
-export interface Recording {
-  blob: Blob;
-  mimeType: string;
-  /** When recording actually began — the meeting's true start time. */
-  startedAtUtc: string;
-  /** Wall-clock seconds excluding paused stretches. */
-  durationSec: number;
-}
-
 export class RecorderError extends Error {}
 
 /**
- * Wraps MediaRecorder with the bookkeeping the calendar needs: the real start
- * instant and a duration that excludes paused time.
+ * Wraps MediaRecorder with the bookkeeping the calendar needs — the real start
+ * instant and a duration excluding paused time — and persists as it goes.
  */
 export class MeetingRecorder {
   private recorder?: MediaRecorder;
   private stream?: MediaStream;
-  private chunks: Blob[] = [];
   private startedAtMs = 0;
   private accumulatedMs = 0;
   private resumedAtMs = 0;
   private mimeType = '';
+  private sessionId = '';
+  /** Tracks in-flight IndexedDB writes so stop() can wait for them. */
+  private pendingWrites: Array<Promise<unknown>> = [];
 
   get state(): 'inactive' | 'recording' | 'paused' {
     return this.recorder?.state ?? 'inactive';
@@ -71,7 +80,11 @@ export class MeetingRecorder {
     return (this.accumulatedMs + running) / 1000;
   }
 
-  async start(): Promise<void> {
+  get id(): string {
+    return this.sessionId;
+  }
+
+  async start(): Promise<string> {
     if (!isRecordingSupported()) {
       throw new RecorderError('이 브라우저는 녹음을 지원하지 않습니다.');
     }
@@ -96,28 +109,48 @@ export class MeetingRecorder {
       throw new RecorderError(`마이크를 열 수 없습니다: ${(err as Error).message}`);
     }
 
-    const mimeType = pickMimeType();
-    this.recorder = new MediaRecorder(this.stream, mimeType ? { mimeType } : undefined);
+    const preferred = pickMimeType();
+    this.recorder = new MediaRecorder(this.stream, preferred ? { mimeType: preferred } : undefined);
     // Read it back from the recorder: the browser may have chosen differently.
-    this.mimeType = this.recorder.mimeType || mimeType || 'audio/webm';
+    this.mimeType = this.recorder.mimeType || preferred || 'audio/webm';
 
-    this.chunks = [];
-    this.recorder.ondataavailable = (e) => {
-      if (e.data.size > 0) this.chunks.push(e.data);
-    };
-
-    // A timeslice means data arrives periodically instead of only at stop, so a
-    // crashed or closed tab does not lose the entire recording.
-    this.recorder.start(5000);
     this.startedAtMs = Date.now();
     this.resumedAtMs = this.startedAtMs;
     this.accumulatedMs = 0;
+    this.pendingWrites = [];
+    this.sessionId = `rec-${this.startedAtMs}-${Math.random().toString(36).slice(2, 8)}`;
+
+    // Ask before recording starts, so the grant covers the whole session.
+    void requestPersistentStorage();
+
+    await createSession({
+      id: this.sessionId,
+      startedAtUtc: new Date(this.startedAtMs).toISOString(),
+      mimeType: this.mimeType,
+      durationSec: 0,
+      state: 'recording',
+      updatedAtMs: Date.now(),
+    });
+
+    this.recorder.ondataavailable = (e) => {
+      if (e.data.size === 0) return;
+      // Fire-and-forget, but tracked: stop() awaits these so the final chunk is
+      // never dropped.
+      const write = appendChunk(this.sessionId, e.data).catch((err) => {
+        console.error('Could not persist a recording chunk', err);
+      });
+      this.pendingWrites.push(write);
+    };
+
+    this.recorder.start(TIMESLICE_MS);
+    return this.sessionId;
   }
 
   pause(): void {
     if (this.recorder?.state !== 'recording') return;
     this.recorder.pause();
     this.accumulatedMs += Date.now() - this.resumedAtMs;
+    void updateSession(this.sessionId, { durationSec: this.accumulatedMs / 1000 });
   }
 
   resume(): void {
@@ -126,8 +159,19 @@ export class MeetingRecorder {
     this.resumedAtMs = Date.now();
   }
 
-  /** Stops and returns the recording. Always releases the microphone. */
-  async stop(): Promise<Recording> {
+  /** Persists elapsed time periodically, so a crash leaves a sane duration. */
+  checkpoint(): void {
+    if (this.state !== 'recording') return;
+    void updateSession(this.sessionId, { durationSec: this.elapsedSec });
+  }
+
+  /**
+   * Stops recording and marks the session complete.
+   *
+   * The audio stays in IndexedDB: the caller uploads it and deletes the session
+   * only on success, so a failed upload is retryable rather than fatal.
+   */
+  async stop(): Promise<{ sessionId: string; durationSec: number; startedAtUtc: string; mimeType: string }> {
     const recorder = this.recorder;
     if (!recorder || recorder.state === 'inactive') {
       throw new RecorderError('녹음이 시작되지 않았습니다.');
@@ -137,30 +181,35 @@ export class MeetingRecorder {
       this.accumulatedMs += Date.now() - this.resumedAtMs;
     }
 
-    const blob = await new Promise<Blob>((resolve, reject) => {
-      recorder.onstop = () => resolve(new Blob(this.chunks, { type: this.mimeType }));
+    await new Promise<void>((resolve, reject) => {
+      recorder.onstop = () => resolve();
       recorder.onerror = () => reject(new RecorderError('녹음 중 오류가 발생했습니다.'));
+      // requestData flushes whatever is buffered before the final stop event.
+      if (recorder.state !== 'inactive') recorder.requestData();
       recorder.stop();
     }).finally(() => this.release());
 
-    if (blob.size === 0) throw new RecorderError('녹음된 오디오가 없습니다.');
+    // The last ondataavailable fires around stop; wait for its write to land.
+    await Promise.all(this.pendingWrites);
+
+    const durationSec = this.accumulatedMs / 1000;
+    await updateSession(this.sessionId, { state: 'complete', durationSec });
 
     return {
-      blob,
-      mimeType: this.mimeType,
+      sessionId: this.sessionId,
+      durationSec,
       startedAtUtc: new Date(this.startedAtMs).toISOString(),
-      durationSec: this.accumulatedMs / 1000,
+      mimeType: this.mimeType,
     };
   }
 
-  /** Abandons the recording and releases the microphone. */
-  cancel(): void {
+  /** Stops recording without marking it complete; the audio stays recoverable. */
+  abandon(): void {
     if (this.recorder && this.recorder.state !== 'inactive') {
       this.recorder.onstop = null;
       this.recorder.stop();
     }
     this.release();
-    this.chunks = [];
   }
 
   /** Stops every track, which is what turns off the browser's recording indicator. */

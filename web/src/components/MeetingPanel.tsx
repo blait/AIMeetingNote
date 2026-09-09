@@ -4,6 +4,7 @@ import { api, ApiError } from '../api';
 import type { MeetingSummary } from '../api';
 import { formatDuration, fromLocalInputValue, kstDateTime, toLocalInputValue } from '../time';
 import { StatusBadge } from './StatusBadge';
+import { Markdown } from './Markdown';
 
 interface Props {
   meeting: MeetingSummary;
@@ -224,6 +225,17 @@ export function MeetingPanel({ meeting, showOwner, onChanged, onClose }: Props) 
         <button className={tab === 'transcript' ? 'on' : ''} onClick={() => setTab('transcript')}>
           전사문
         </button>
+        <button
+          className="ghost"
+          disabled={tab === 'note' ? note === undefined : transcript === undefined}
+          onClick={() => {
+            const text = tab === 'note' ? note : transcript;
+            if (text) void navigator.clipboard.writeText(text);
+          }}
+          title="마크다운 원문을 클립보드로 복사"
+        >
+          복사
+        </button>
         <button className="ghost" onClick={() => setEditing((v) => !v)}>
           일정 편집
         </button>
@@ -267,12 +279,12 @@ export function MeetingPanel({ meeting, showOwner, onChanged, onClose }: Props) 
           note === undefined ? (
             <p className="muted">불러오는 중…</p>
           ) : (
-            <pre className="md">{note}</pre>
+            <Markdown source={note} />
           )
         ) : transcript === undefined ? (
           <p className="muted">불러오는 중…</p>
         ) : (
-          <pre className="md">{transcript}</pre>
+          <Markdown source={transcript} />
         )}
       </div>
     </div>

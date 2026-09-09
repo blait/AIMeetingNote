@@ -3,12 +3,13 @@ import { useAuth } from 'react-oidc-context';
 import { api, setTokenProvider } from './api';
 import type { MeetingSummary, Session } from './api';
 import type { AppConfig } from './config';
-import { kstToday, monthDays, rangeFor, rangeLabel, shift, weekDays } from './time';
+import { kstDateTime, kstToday, monthDays, rangeFor, rangeLabel, shift, weekDays } from './time';
 import type { ViewMode } from './time';
 import { MonthGrid } from './components/MonthGrid';
 import { TimeGrid } from './components/TimeGrid';
 import { MeetingPanel } from './components/MeetingPanel';
 import { CaptureBar } from './components/CaptureBar';
+import { PendingRecordings } from './components/PendingRecordings';
 import { AdminPanel } from './components/AdminPanel';
 import { isTerminal } from './components/StatusBadge';
 
@@ -24,6 +25,16 @@ export function App({ config }: { config: AppConfig }) {
   const [loading, setLoading] = useState(false);
   const [session, setSession] = useState<Session>();
   const [showAdmin, setShowAdmin] = useState(false);
+  // Bumped whenever the local recording store changes, to re-read it.
+  const [recordingsKey, setRecordingsKey] = useState(0);
+  // Collapsing the calendar gives the note and transcript the full width.
+  const [calendarCollapsed, setCalendarCollapsed] = useState(
+    () => localStorage.getItem('calendarCollapsed') === '1',
+  );
+
+  useEffect(() => {
+    localStorage.setItem('calendarCollapsed', calendarCollapsed ? '1' : '0');
+  }, [calendarCollapsed]);
 
   // The API client reads the token through this, so it always gets a fresh one.
   useEffect(() => {
@@ -147,6 +158,13 @@ export function App({ config }: { config: AppConfig }) {
           </div>
           <button
             className="ghost"
+            onClick={() => setCalendarCollapsed((v) => !v)}
+            title={calendarCollapsed ? '캘린더 펼치기' : '캘린더 접기 — 노트를 넓게 봅니다'}
+          >
+            {calendarCollapsed ? '캘린더 펼치기 ›' : '‹ 캘린더 접기'}
+          </button>
+          <button
+            className="ghost"
             onClick={() => {
               // Cognito's discovery document omits end_session_endpoint, so
               // signoutRedirect() can fail. Redirect to /logout directly.
@@ -164,10 +182,23 @@ export function App({ config }: { config: AppConfig }) {
 
       {error && <div className="alert error">{error}</div>}
 
-      <CaptureBar anchorDay={anchorDay} onCreated={refresh} />
+      <CaptureBar
+        anchorDay={anchorDay}
+        onCreated={refresh}
+        onRecordingStored={() => setRecordingsKey((k) => k + 1)}
+      />
 
-      <main className="main">
-        {mode === 'month' ? (
+      {/* Anything recorded but not yet uploaded, so a dropped connection is visible. */}
+      <PendingRecordings
+        reloadKey={recordingsKey}
+        onUploaded={() => {
+          setRecordingsKey((k) => k + 1);
+          void refresh();
+        }}
+      />
+
+      <main className={`main ${calendarCollapsed ? 'collapsed' : ''}`}>
+        {calendarCollapsed ? null : mode === 'month' ? (
           <MonthGrid
             days={days}
             meetings={meetings}
@@ -185,6 +216,25 @@ export function App({ config }: { config: AppConfig }) {
             selectedId={selectedId}
             onSelect={(m) => setSelectedId(m.meetingId)}
           />
+        )}
+
+        {calendarCollapsed && (
+          <div className="collapsed-list">
+            <h3>{rangeLabel(mode, anchorDay)} · {meetings.length}건</h3>
+            {meetings.map((m) => (
+              <button
+                key={m.meetingId}
+                className={`chip s-${m.status.toLowerCase()} ${
+                  selectedId === m.meetingId ? 'sel' : ''
+                }`}
+                onClick={() => setSelectedId(m.meetingId)}
+              >
+                <span className="chip-time">{kstDateTime(m.startUtc)}</span>
+                <span className="chip-title">{m.title ?? '(제목 생성 중)'}</span>
+              </button>
+            ))}
+            {meetings.length === 0 && <p className="muted">이 기간에는 회의가 없습니다.</p>}
+          </div>
         )}
 
         <aside className="side">

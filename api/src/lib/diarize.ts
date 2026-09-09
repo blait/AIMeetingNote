@@ -95,17 +95,56 @@ export function toDialogue(output: TranscribeOutput): DialogueTurn[] {
   return turns;
 }
 
+export interface RenderOptions {
+  /** Real names for the `spk_N` labels; unmapped labels render as-is. */
+  speakerMap?: Record<string, string>;
+  /** Meeting title, used as the document heading. */
+  title?: string;
+  /** Meeting start, rendered under the heading in Asia/Seoul. */
+  startUtc?: string;
+  durationSec?: number;
+}
+
+/** Asia/Seoul has no DST, so a fixed +09:00 render is always correct. */
+function toKst(utc: string): string {
+  return new Intl.DateTimeFormat('ko-KR', {
+    timeZone: 'Asia/Seoul',
+    dateStyle: 'long',
+    timeStyle: 'short',
+    hour12: false,
+  }).format(new Date(Date.parse(utc)));
+}
+
 /**
- * Renders turns as plain text, optionally substituting real names for the
- * `spk_N` labels.
+ * Renders the transcript as markdown.
+ *
+ * Speaker turns become bold-labelled blockquote-free paragraphs with the
+ * timestamp as inline code, so the transcript reads as a document and can be
+ * pasted into any markdown tool alongside the note.
  */
-export function renderDialogue(
-  turns: DialogueTurn[],
-  speakerMap: Record<string, string> = {},
-): string {
-  return turns
-    .map((t) => `[${formatOffset(t.startSec)}] ${speakerMap[t.speaker] ?? t.speaker}: ${t.text}`)
-    .join('\n\n');
+export function renderDialogue(turns: DialogueTurn[], opts: RenderOptions = {}): string {
+  const speakerMap = opts.speakerMap ?? {};
+  const lines: string[] = [];
+
+  lines.push(`# ${opts.title?.trim() || '회의 전사문'}`, '');
+
+  const meta: string[] = [];
+  if (opts.startUtc) meta.push(toKst(opts.startUtc));
+  if (opts.durationSec) meta.push(`약 ${Math.round(opts.durationSec / 60)}분`);
+  const speakerCount = new Set(turns.map((t) => t.speaker)).size;
+  if (speakerCount > 0) meta.push(`화자 ${speakerCount}명`);
+  if (meta.length) lines.push(`*${meta.join(' · ')}*`, '');
+
+  lines.push('---', '');
+
+  for (const turn of turns) {
+    const name = speakerMap[turn.speaker] ?? turn.speaker;
+    // Escaping the underscore keeps `spk_0` from italicising in strict renderers.
+    const label = name.replace(/_/g, '\\_');
+    lines.push(`**${label}** \`${formatOffset(turn.startSec)}\``, '', turn.text, '');
+  }
+
+  return lines.join('\n').trimEnd() + '\n';
 }
 
 /** Distinct speaker labels, for seeding the rename UI. */

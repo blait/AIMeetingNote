@@ -5,17 +5,20 @@
 import { useEffect, useRef, useState } from 'react';
 import { api, uploadToPresignedUrl } from '../api';
 import { MeetingRecorder, extensionFor, isRecordingSupported } from '../recorder';
+import { assembleBlob, deleteSession, getSession, updateSession } from '../recordingStore';
 import { formatElapsed, fromLocalInputValue, toLocalInputValue } from '../time';
 
 interface Props {
   /** The day the calendar is showing, so the form prefills somewhere sensible. */
   anchorDay: string;
   onCreated: () => void;
+  /** Tells the parent to re-read the local recording store. */
+  onRecordingStored: () => void;
 }
 
 type Phase = 'idle' | 'recording' | 'paused' | 'uploading';
 
-export function CaptureBar({ anchorDay, onCreated }: Props) {
+export function CaptureBar({ anchorDay, onCreated, onRecordingStored }: Props) {
   const fileInput = useRef<HTMLInputElement>(null);
   const recorder = useRef<MeetingRecorder | null>(null);
 
@@ -39,8 +42,16 @@ export function CaptureBar({ anchorDay, onCreated }: Props) {
     return () => clearInterval(timer);
   }, [phase]);
 
-  // Releasing the microphone on unmount also clears the browser's recording dot.
-  useEffect(() => () => recorder.current?.cancel(), []);
+  // Persist elapsed time periodically, so an abrupt end leaves a sane duration.
+  useEffect(() => {
+    if (phase !== 'recording') return;
+    const timer = setInterval(() => recorder.current?.checkpoint(), 10_000);
+    return () => clearInterval(timer);
+  }, [phase]);
+
+  // Release the microphone on unmount, but keep the audio: abandon() stops the
+  // tracks without discarding what has been stored.
+  useEffect(() => () => recorder.current?.abandon(), []);
 
   // Losing an in-progress recording to an accidental navigation would be costly.
   useEffect(() => {
@@ -58,11 +69,19 @@ export function CaptureBar({ anchorDay, onCreated }: Props) {
       recorder.current = rec;
       setElapsed(0);
       setPhase('recording');
+      // The session now exists locally, so show it even before it finishes.
+      onRecordingStored();
     } catch (err) {
       setError((err as Error).message);
     }
   }
 
+  /**
+   * Stops recording and uploads.
+   *
+   * The audio is already in IndexedDB by this point, so a failed upload leaves a
+   * recoverable recording in the pending list rather than losing the meeting.
+   */
   async function finishRecording() {
     const rec = recorder.current;
     if (!rec) return;
@@ -71,28 +90,43 @@ export function CaptureBar({ anchorDay, onCreated }: Props) {
     try {
       const result = await rec.stop();
       recorder.current = null;
+      // Surface it in the pending list immediately, before the upload is tried.
+      onRecordingStored();
 
+      const session = await getSession(result.sessionId);
+      if (!session) throw new Error('녹음을 찾을 수 없습니다.');
+
+      const blob = await assembleBlob(session);
       const stamp = toLocalInputValue(result.startedAtUtc).replace(/[-:T]/g, '').slice(0, 12);
       const filename = `recording-${stamp}.${extensionFor(result.mimeType)}`;
-      const file = new File([result.blob], filename, { type: result.mimeType });
+      const file = new File([blob], filename, { type: result.mimeType });
 
-      await send(file, {
-        startUtc: result.startedAtUtc,
-        durationSec: result.durationSec,
-        // The recorder observed the start directly, so it outranks any inference.
-        timeSource: 'recorder',
-      });
+      await send(
+        file,
+        {
+          startUtc: result.startedAtUtc,
+          durationSec: result.durationSec,
+          // The recorder observed the start directly, so it outranks inference.
+          timeSource: 'recorder',
+        },
+        result.sessionId,
+      );
     } catch (err) {
-      setError((err as Error).message);
+      setError(
+        `${(err as Error).message} — 녹음은 "업로드되지 않은 녹음" 목록에 보관되어 있습니다.`,
+      );
       setPhase('idle');
+      onRecordingStored();
     }
   }
 
-  function discardRecording() {
-    recorder.current?.cancel();
+  /** Stops recording but keeps the audio, so nothing is destroyed by accident. */
+  function stopWithoutUploading() {
+    recorder.current?.abandon();
     recorder.current = null;
     setPhase('idle');
     setElapsed(0);
+    onRecordingStored();
   }
 
   /** Presign, upload, and let the pipeline take it from there. */
@@ -105,6 +139,8 @@ export function CaptureBar({ anchorDay, onCreated }: Props) {
       title?: string;
       attendees?: string[];
     },
+    /** Local recording to clear once the upload is confirmed. */
+    sessionId?: string,
   ) {
     setProgress(0);
     try {
@@ -116,10 +152,21 @@ export function CaptureBar({ anchorDay, onCreated }: Props) {
         ...opts,
       });
       await uploadToPresignedUrl(url, file, contentType, setProgress);
+      // Only delete the local copy after the bytes are safely in S3.
+      if (sessionId) {
+        await deleteSession(sessionId);
+        onRecordingStored();
+      }
       resetForm();
       onCreated();
     } catch (err) {
-      setError((err as Error).message);
+      const message = (err as Error).message;
+      setError(message);
+      if (sessionId) {
+        await updateSession(sessionId, { lastError: message }).catch(() => undefined);
+        onRecordingStored();
+      }
+      throw err;
     } finally {
       setProgress(undefined);
       setPhase('idle');
@@ -152,6 +199,8 @@ export function CaptureBar({ anchorDay, onCreated }: Props) {
       return;
     }
     setPhase('uploading');
+    // send() rethrows so the recording path can react; the error is already
+    // displayed, so swallow it here.
     void send(pendingFile, {
       startUtc,
       timeSource: 'user',
@@ -160,7 +209,7 @@ export function CaptureBar({ anchorDay, onCreated }: Props) {
         .split(',')
         .map((a) => a.trim())
         .filter(Boolean),
-    });
+    }).catch(() => undefined);
   }
 
   const busy = phase === 'uploading' || progress !== undefined;
@@ -207,8 +256,12 @@ export function CaptureBar({ anchorDay, onCreated }: Props) {
             <button className="primary" onClick={() => void finishRecording()}>
               녹음 종료 후 전사
             </button>
-            <button className="ghost" onClick={discardRecording}>
-              취소
+            <button
+              className="ghost"
+              onClick={stopWithoutUploading}
+              title="녹음을 멈추고 목록에 보관합니다 (삭제하지 않음)"
+            >
+              중단
             </button>
           </div>
         ) : busy ? (

@@ -47,10 +47,19 @@ export async function processCompletedJob(meetingId: string): Promise<void> {
   const turns = toDialogue(raw);
   const speakers = speakerLabels(turns);
   const dialogueKey = `transcripts/${meetingId}/dialogue.json`;
-  const dialogueTextKey = `transcripts/${meetingId}/dialogue.txt`;
+  const dialogueTextKey = `transcripts/${meetingId}/dialogue.md`;
 
   await putJson(dialogueKey, { turns, speakers });
-  await putText(dialogueTextKey, renderDialogue(turns, meeting.speakerMap ?? {}));
+  await putText(
+    dialogueTextKey,
+    renderDialogue(turns, {
+      speakerMap: meeting.speakerMap,
+      title: meeting.title,
+      startUtc: meeting.startUtc,
+      durationSec: meeting.durationSec,
+    }),
+    'text/markdown; charset=utf-8',
+  );
 
   await updateMeeting(meetingId, {
     status: 'SUMMARIZING',

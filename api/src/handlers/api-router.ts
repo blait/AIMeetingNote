@@ -333,7 +333,8 @@ async function createUpload(caller: Caller, event: FunctionUrlEvent): Promise<Re
 
 async function transcriptRoute(meeting: MeetingItem): Promise<Reply> {
   if (!meeting.dialogueTextKey) throw new NotFound('Transcript not ready');
-  return text(200, await getText(meeting.dialogueTextKey), 'text/plain; charset=utf-8');
+  // Markdown, same as the note, so both render identically in the UI.
+  return text(200, await getText(meeting.dialogueTextKey), 'text/markdown; charset=utf-8');
 }
 
 async function noteRoute(meeting: MeetingItem): Promise<Reply> {
@@ -411,7 +412,16 @@ async function speakersRoute(meeting: MeetingItem, event: FunctionUrlEvent): Pro
 
   if (meeting.dialogueKey && meeting.dialogueTextKey) {
     const { turns } = await getJson<{ turns: DialogueTurn[] }>(meeting.dialogueKey);
-    await putText(meeting.dialogueTextKey, renderDialogue(turns, clean));
+    await putText(
+      meeting.dialogueTextKey,
+      renderDialogue(turns, {
+        speakerMap: clean,
+        title: meeting.title,
+        startUtc: meeting.startUtc,
+        durationSec: meeting.durationSec,
+      }),
+      'text/markdown; charset=utf-8',
+    );
   }
 
   return json(200, { message: 'Speakers updated', speakerMap: clean });

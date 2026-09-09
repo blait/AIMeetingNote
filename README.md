@@ -85,6 +85,10 @@ aws cognito-idp admin-add-user-to-group --user-pool-id $POOL \
 **녹음**: "● 녹음 시작"을 누르면 마이크로 녹음한다. 일시정지·계속을 지원하고, 정지하면
 바로 업로드되어 전사가 시작된다. 시작 시각은 녹음이 실제로 시작된 순간을 그대로 쓴다.
 
+녹음 데이터는 **5초마다 브라우저의 IndexedDB에 기록**된다. 인터넷이 끊기거나 탭이 닫혀도
+오디오는 남아 있고, 다시 접속하면 상단에 "업로드되지 않은 녹음"으로 나타나 **업로드 재시도 ·
+파일로 저장 · 삭제**를 선택할 수 있다. 로컬 사본은 업로드가 확인된 뒤에만 지워진다.
+
 **업로드**: 파일을 끌어다 놓거나 선택하면 **회의 시작 일시**(분 단위)를 입력받는다.
 회의명과 참석자는 선택 사항이다 — 회의명을 비우면 전사 후 자동 생성되고, 참석자를 넣으면
 화자 라벨(spk_0 등)을 실제 이름으로 추정하는 데 쓰인다.
@@ -94,7 +98,11 @@ aws cognito-idp admin-add-user-to-group --user-pool-id $POOL \
 파일에서 4일 차이가 났다).
 
 일정 블록을 클릭하면 노트·전사문을 보고, 제목·시각·참석자를 편집하거나 노트를 재생성할 수
-있다. 직접 지정한 제목은 노트를 재생성해도 유지된다.
+있다. 직접 지정한 제목은 노트를 재생성해도 유지된다. **캘린더 접기**를 누르면 캘린더가 목록으로
+줄어들고 노트·전사문이 넓게 표시된다(선택은 기억된다).
+
+노트와 전사문은 모두 **마크다운**이다. 전사문은 제목·일시·화자 수 머리말과 화자별 굵은 라벨,
+타임스탬프 코드 스팬을 갖는 문서 형태이며, "복사"로 원문을 그대로 가져다 쓸 수 있다.
 
 ### CLI
 
@@ -115,6 +123,12 @@ COGNITO_ID_TOKEN=$(...) scripts/verify-deployed.sh            # 실제 배포 �
 
 npx tsx web/test/time.manual.ts                               # KST 날짜/뷰 범위 계산
 scripts/verify-team-isolation.sh                              # 팀 격리·권한 경계
+
+# 브라우저 측 로직은 번들 후 실행한다 (tsx는 JSX/IndexedDB 설정이 번거롭다)
+npx esbuild web/test/recordingStore.manual.ts --bundle --platform=node \
+  --format=cjs --outfile=web/test/.store-test.cjs && node web/test/.store-test.cjs
+npx esbuild web/test/markdown.manual.tsx --bundle --platform=node --jsx=automatic \
+  --format=cjs --outfile=web/test/.md-test.cjs && node web/test/.md-test.cjs
 npx tsx api/test/mvhd.manual.ts "New Recording 4.m4a"         # 녹음 시각 추출
 npx tsx api/test/diarize.manual.ts <transcribe-output.json>   # 화자분리 변환
 ```
@@ -148,6 +162,11 @@ $0.10 미만이며 전부 scale-to-zero다. 로그는 14일 후 만료된다.
   호출에서 실패한다. 업로드의 MIME 타입에서 도출한다.
 - **`datetime-local` 값을 `toISOString().slice(0,16)`으로 만들면 9시간 틀린다.**
   입력은 서울 벽시계 시각이므로 오프셋을 명시해 파싱해야 한다.
+- **녹음 청크를 메모리 배열에만 두면 안 된다.** 세션이 끊기거나 탭이 닫히면 회의가 통째로
+  사라지고 흔적조차 남지 않는다. 도착하는 즉시 IndexedDB에 쓰고, 업로드가 확인된 뒤에만
+  지운다. 업로드 실패도 삭제 사유가 아니다.
+- **마크다운을 `dangerouslySetInnerHTML`로 렌더하지 않는다.** 전사문에는 발화자가 말한
+  내용이 그대로 들어가므로, React 엘리먼트로만 만들어 주입 자체를 불가능하게 한다.
 - **팀 밖의 회의는 403이 아니라 404로 답한다.** 403은 "그 ID가 존재한다"는 정보를
   흘리기 때문이다.
 - CloudFront와 Cognito Hosted UI 도메인은 공개 resolvable이다. 여기서 "퍼블릭 차단"은
@@ -159,5 +178,7 @@ $0.10 미만이며 전부 scale-to-zero다. 로그는 14일 후 만료된다.
 - 마이크 접근은 HTTPS(또는 localhost)에서만 허용된다. CloudFront 경유라 문제없다.
 - **탭에서 들리는 소리는 녹음되지 않는다.** 마이크 입력만 담기므로, 화상회의는 스피커로
   들으며 녹음하거나 회의 도구 자체의 녹음 기능을 쓰고 그 파일을 업로드해야 한다.
-- 녹음 중 탭을 닫으면 경고가 뜬다. 5초 단위로 데이터를 받아 두므로 완전히 날리지는 않지만,
-  종료 버튼을 누르지 않으면 업로드는 되지 않는다.
+- 녹음 중 탭을 닫으면 경고가 뜨고, 이미 기록된 오디오는 IndexedDB에 남아 다시 접속했을 때
+  복구된다. 최악의 손실은 마지막 5초 구간이다.
+- 로컬 보관분은 브라우저 저장소에 있으므로 **사이트 데이터를 지우면 함께 사라진다.** 오래
+  두지 말고 업로드하거나 "파일로 저장"으로 내려두는 편이 안전하다.

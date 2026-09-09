@@ -38,7 +38,9 @@ export const handler = async (event: SummarizeEvent): Promise<void> => {
 
   try {
     const { turns } = await getJson<{ turns: DialogueTurn[] }>(meeting.dialogueKey);
-    const dialogue = renderDialogue(turns, meeting.speakerMap ?? {});
+    // No document heading here: this text is the model's input, and the prompt
+    // supplies the meeting metadata separately.
+    const dialogue = renderDialogue(turns, { speakerMap: meeting.speakerMap });
 
     const ctx = {
       // A user-supplied name is authoritative; otherwise the model titles it.
