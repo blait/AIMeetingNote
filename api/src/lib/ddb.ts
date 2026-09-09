@@ -30,6 +30,10 @@ export type TimeSource = 'user' | 'recorder' | 'mvhd' | 'upload';
  * A meeting is the calendar entry. There is no external calendar to reconcile
  * against: the recording's own time places it on the grid, and the title comes
  * from the generated note.
+ *
+ * Meetings belong to a team, not a user, so colleagues see the same calendar.
+ * `owner` is kept for attribution ("who uploaded this") but grants nothing on
+ * its own — visibility follows `teamId`.
  */
 export interface MeetingItem {
   pk: string;
@@ -37,7 +41,11 @@ export interface MeetingItem {
   gsi1pk: string;
   gsi1sk: string;
   meetingId: string;
+  /** Which team's calendar this appears on. */
+  teamId: string;
+  /** The `sub` of whoever uploaded it, for display only. */
   owner: string;
+  ownerEmail?: string;
   status: MeetingStatus;
   /** Generated from the note; falls back to the filename until then. */
   title?: string;
@@ -71,9 +79,9 @@ export interface MeetingItem {
 
 export const keys = {
   meeting: (meetingId: string) => ({ pk: `MEETING#${meetingId}`, sk: 'META' as const }),
-  /** Meetings for an owner, sorted by start time — the calendar's range query. */
-  gsi1: (owner: string, startUtc: string) => ({
-    gsi1pk: `OWNER#${owner}`,
+  /** Meetings for a team, sorted by start time — the calendar's range query. */
+  gsi1: (teamId: string, startUtc: string) => ({
+    gsi1pk: `TEAM#${teamId}`,
     gsi1sk: `START#${startUtc}`,
   }),
 };
@@ -141,9 +149,9 @@ export async function updateMeeting(
   );
 }
 
-/** Meetings starting within a UTC range, earliest first (calendar reading order). */
-export async function listMeetings(
-  owner: string,
+/** One team's meetings within a UTC range, earliest first. */
+async function listTeamMeetings(
+  teamId: string,
   fromUtc: string,
   toUtc: string,
 ): Promise<MeetingItem[]> {
@@ -153,7 +161,7 @@ export async function listMeetings(
       IndexName: 'gsi1',
       KeyConditionExpression: 'gsi1pk = :p AND gsi1sk BETWEEN :a AND :b',
       ExpressionAttributeValues: {
-        ':p': `OWNER#${owner}`,
+        ':p': `TEAM#${teamId}`,
         ':a': `START#${fromUtc}`,
         ':b': `START#${toUtc}`,
       },
@@ -163,14 +171,31 @@ export async function listMeetings(
   return (res.Items ?? []) as MeetingItem[];
 }
 
-/** Every meeting for an owner — used by the reaper. */
-export async function listAllMeetings(owner: string): Promise<MeetingItem[]> {
+/**
+ * The calendar view: every team the caller belongs to, merged in start order.
+ *
+ * Teams are queried in parallel and merged here rather than scanned, so the read
+ * cost stays proportional to what is actually shown.
+ */
+export async function listMeetingsForTeams(
+  teamIds: string[],
+  fromUtc: string,
+  toUtc: string,
+): Promise<MeetingItem[]> {
+  const perTeam = await Promise.all(
+    teamIds.map((teamId) => listTeamMeetings(teamId, fromUtc, toUtc)),
+  );
+  return perTeam.flat().sort((a, b) => a.startUtc.localeCompare(b.startUtc));
+}
+
+/** Every meeting for a team — used by the reaper. */
+export async function listAllMeetings(teamId: string): Promise<MeetingItem[]> {
   const res = await doc.send(
     new QueryCommand({
       TableName: TABLE,
       IndexName: 'gsi1',
       KeyConditionExpression: 'gsi1pk = :p',
-      ExpressionAttributeValues: { ':p': `OWNER#${owner}` },
+      ExpressionAttributeValues: { ':p': `TEAM#${teamId}` },
       ScanIndexForward: false,
     }),
   );
@@ -178,28 +203,28 @@ export async function listAllMeetings(owner: string): Promise<MeetingItem[]> {
 }
 
 /**
- * Records which owners the scheduled reaper should process.
+ * Records which teams the scheduled reaper should sweep.
  *
- * The reaper runs with no caller, so it needs to discover owners somehow. A
- * Cognito `sub` is not known until a user exists, so passing it as an
- * environment variable would force a second deploy.
+ * The reaper runs with no caller, so it needs to discover teams somehow. Team
+ * ids are not known until users exist, so an environment variable would force a
+ * redeploy every time a team is added.
  */
-export async function registerOwner(owner: string): Promise<void> {
+export async function registerTeam(teamId: string): Promise<void> {
   await doc.send(
     new PutCommand({
       TableName: TABLE,
-      Item: { pk: 'OWNERS', sk: `OWNER#${owner}`, owner, updatedAt: new Date().toISOString() },
+      Item: { pk: 'TEAMS', sk: `TEAM#${teamId}`, teamId, updatedAt: new Date().toISOString() },
     }),
   );
 }
 
-export async function listOwners(): Promise<string[]> {
+export async function listTeams(): Promise<string[]> {
   const res = await doc.send(
     new QueryCommand({
       TableName: TABLE,
       KeyConditionExpression: 'pk = :p',
-      ExpressionAttributeValues: { ':p': 'OWNERS' },
+      ExpressionAttributeValues: { ':p': 'TEAMS' },
     }),
   );
-  return ((res.Items ?? []) as Array<{ owner: string }>).map((i) => i.owner);
+  return ((res.Items ?? []) as Array<{ teamId: string }>).map((i) => i.teamId);
 }

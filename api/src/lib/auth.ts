@@ -1,5 +1,5 @@
 /**
- * Verifies the caller's Cognito ID token.
+ * Verifies the caller's Cognito ID token and derives their teams.
  *
  * The token arrives in `X-Id-Token`, not `Authorization`. That is forced on us:
  * CloudFront OAC with `SigningBehavior: always` signs every origin request and
@@ -7,11 +7,20 @@
  * `Authorization: Bearer` would never reach this function. The `no-override`
  * alternative stops CloudFront signing altogether, which an AWS_IAM function
  * URL then rejects with 403 — so a custom header is the only workable route.
+ *
+ * Teams are Cognito groups. Group membership rides along in the `cognito:groups`
+ * claim, so a request needs no extra lookup to know what the caller may read.
  */
 import { CognitoJwtVerifier } from 'aws-jwt-verify';
 import { userPoolClientId } from './runtime-config';
 
 type Verifier = ReturnType<typeof CognitoJwtVerifier.create>;
+
+/** Groups with this prefix are teams; anything else is a role. */
+export const TEAM_GROUP_PREFIX = 'team-';
+
+/** Membership of this group unlocks the user-management routes. */
+export const ADMIN_GROUP = 'admins';
 
 /**
  * Held at module scope so the cached JWKS survives across invocations. Built
@@ -31,12 +40,27 @@ function getVerifier(): Promise<Verifier> {
 }
 
 export interface Caller {
-  /** Cognito `sub` — the stable per-user key used throughout the table. */
+  /** Cognito `sub` — the stable per-user identifier. */
   sub: string;
   email?: string;
+  /** Teams the caller may read, most-specific first. Never empty. */
+  teams: string[];
+  /** Where new meetings land. */
+  primaryTeam: string;
+  isAdmin: boolean;
 }
 
 export class Unauthorized extends Error {}
+export class Forbidden extends Error {}
+
+/**
+ * A user in no team still needs somewhere to put their meetings, so they get a
+ * private team keyed by their own `sub`. Nobody else can ever be in it, which
+ * makes "not shared" the default rather than something to remember to configure.
+ */
+export function personalTeam(sub: string): string {
+  return `personal-${sub}`;
+}
 
 export async function authenticate(
   headers: Record<string, string | undefined>,
@@ -45,13 +69,38 @@ export async function authenticate(
   const token = headers['x-id-token'] ?? headers['X-Id-Token'];
   if (!token) throw new Unauthorized('Missing X-Id-Token header');
 
+  let payload: Awaited<ReturnType<Verifier['verify']>>;
   try {
-    const payload = await (await getVerifier()).verify(token);
-    return {
-      sub: payload.sub,
-      email: typeof payload.email === 'string' ? payload.email : undefined,
-    };
+    payload = await (await getVerifier()).verify(token);
   } catch (err) {
     throw new Unauthorized(`Invalid ID token: ${(err as Error).message}`);
   }
+
+  const groups = Array.isArray(payload['cognito:groups'])
+    ? (payload['cognito:groups'] as string[])
+    : [];
+
+  const teamGroups = groups
+    .filter((g) => g.startsWith(TEAM_GROUP_PREFIX))
+    .map((g) => g.slice(TEAM_GROUP_PREFIX.length))
+    .filter(Boolean)
+    .sort();
+
+  // The personal team is always readable, so a user never loses access to their
+  // own recordings by being added to or removed from a team.
+  const teams = [...teamGroups, personalTeam(payload.sub)];
+
+  return {
+    sub: payload.sub,
+    email: typeof payload.email === 'string' ? payload.email : undefined,
+    teams,
+    // Meetings default into the shared team when there is one.
+    primaryTeam: teamGroups[0] ?? personalTeam(payload.sub),
+    isAdmin: groups.includes(ADMIN_GROUP),
+  };
+}
+
+/** Guards the user-management routes. */
+export function requireAdmin(caller: Caller): void {
+  if (!caller.isAdmin) throw new Forbidden('Administrator access required');
 }

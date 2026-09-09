@@ -100,6 +100,20 @@ export class MeetingSttStack extends cdk.Stack {
         requireSymbols: true,
       },
       accountRecovery: cognito.AccountRecovery.EMAIL_ONLY,
+      // Cognito sends the invitation itself, so no mail infrastructure is
+      // needed. The default sender is capped near 50 messages a day, which is
+      // ample for invitations but not for bulk mail.
+      userInvitation: {
+        emailSubject: '미팅 노트 계정이 생성되었습니다',
+        emailBody: [
+          '미팅 노트에 초대되었습니다.',
+          '',
+          '아이디: {username}',
+          '임시 비밀번호: {####}',
+          '',
+          '첫 로그인 시 비밀번호를 변경하게 됩니다.',
+        ].join('<br>'),
+      },
       removalPolicy: RemovalPolicy.DESTROY,
     });
 
@@ -203,6 +217,25 @@ export class MeetingSttStack extends cdk.Stack {
         resources: [
           `arn:aws:ssm:${this.region}:${this.account}:parameter${configPrefix}/*`,
         ],
+      }),
+    );
+
+    // User administration. Scoped to this pool, and deliberately excludes
+    // AdminSetUserPassword and AdminInitiateAuth: the invite flow never needs to
+    // set or use a password, so the API cannot take over an account.
+    apiFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: [
+          'cognito-idp:AdminCreateUser',
+          'cognito-idp:AdminDeleteUser',
+          'cognito-idp:AdminAddUserToGroup',
+          'cognito-idp:AdminRemoveUserFromGroup',
+          'cognito-idp:AdminListGroupsForUser',
+          'cognito-idp:ListUsers',
+          'cognito-idp:ListGroups',
+          'cognito-idp:CreateGroup',
+        ],
+        resources: [userPool.userPoolArn],
       }),
     );
 

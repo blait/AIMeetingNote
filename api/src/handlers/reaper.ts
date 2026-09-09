@@ -5,7 +5,7 @@
  * would otherwise leave a meeting reading TRANSCRIBING forever. This is a
  * required part of the design, not defensive garnish.
  */
-import { listAllMeetings, listOwners, updateMeeting } from '../lib/ddb';
+import { listAllMeetings, listTeams, updateMeeting } from '../lib/ddb';
 import { getJob } from './transcribe-client';
 import { processCompletedJob } from './transcribe-complete';
 
@@ -14,17 +14,17 @@ const TRANSCRIBE_DEADLINE_MS = 60 * 60 * 1000;
 const SUMMARIZE_DEADLINE_MS = 20 * 60 * 1000;
 
 export const handler = async (): Promise<{ reconciled: number }> => {
-  const owners = await listOwners();
-  if (owners.length === 0) return { reconciled: 0 };
+  const teams = await listTeams();
+  if (teams.length === 0) return { reconciled: 0 };
 
   let total = 0;
-  for (const owner of owners) total += await reapOwner(owner);
+  for (const teamId of teams) total += await reapTeam(teamId);
   if (total > 0) console.log(`Reconciled ${total} meeting(s)`);
   return { reconciled: total };
 };
 
-async function reapOwner(owner: string): Promise<number> {
-  const meetings = await listAllMeetings(owner);
+async function reapTeam(teamId: string): Promise<number> {
+  const meetings = await listAllMeetings(teamId);
   const now = Date.now();
   let reconciled = 0;
 

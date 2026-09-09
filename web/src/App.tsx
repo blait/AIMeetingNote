@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useAuth } from 'react-oidc-context';
 import { api, setTokenProvider } from './api';
-import type { MeetingSummary } from './api';
+import type { MeetingSummary, Session } from './api';
 import type { AppConfig } from './config';
 import { kstToday, monthDays, rangeFor, rangeLabel, shift, weekDays } from './time';
 import type { ViewMode } from './time';
@@ -9,6 +9,7 @@ import { MonthGrid } from './components/MonthGrid';
 import { TimeGrid } from './components/TimeGrid';
 import { MeetingPanel } from './components/MeetingPanel';
 import { CaptureBar } from './components/CaptureBar';
+import { AdminPanel } from './components/AdminPanel';
 import { isTerminal } from './components/StatusBadge';
 
 const VIEW_LABELS: Record<ViewMode, string> = { day: '일', week: '주', month: '월' };
@@ -21,6 +22,8 @@ export function App({ config }: { config: AppConfig }) {
   const [selectedId, setSelectedId] = useState<string>();
   const [error, setError] = useState<string>();
   const [loading, setLoading] = useState(false);
+  const [session, setSession] = useState<Session>();
+  const [showAdmin, setShowAdmin] = useState(false);
 
   // The API client reads the token through this, so it always gets a fresh one.
   useEffect(() => {
@@ -46,6 +49,15 @@ export function App({ config }: { config: AppConfig }) {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // Identity and permissions drive what the header offers.
+  useEffect(() => {
+    if (!auth.isAuthenticated) return;
+    void api
+      .session()
+      .then(setSession)
+      .catch((err) => setError((err as Error).message));
+  }, [auth.isAuthenticated]);
 
   // Poll only while something is still processing, then stop.
   const hasActiveWork = useMemo(() => meetings.some((m) => !isTerminal(m.status)), [meetings]);
@@ -109,6 +121,23 @@ export function App({ config }: { config: AppConfig }) {
         </div>
 
         <div className="actions">
+          {session && (
+            <span
+              className="muted team-label"
+              title={
+                session.isPersonal
+                  ? '팀에 속해 있지 않아 올린 회의는 나만 볼 수 있습니다'
+                  : `${session.teams.join(', ')} 팀과 공유됩니다`
+              }
+            >
+              {session.isPersonal ? '개인' : session.teams.join(', ')}
+            </span>
+          )}
+          {session?.isAdmin && (
+            <button className={showAdmin ? 'on' : ''} onClick={() => setShowAdmin((v) => !v)}>
+              사용자 관리
+            </button>
+          )}
           <div className="viewswitch">
             {(['day', 'week', 'month'] as ViewMode[]).map((m) => (
               <button key={m} className={mode === m ? 'on' : ''} onClick={() => setMode(m)}>
@@ -159,9 +188,16 @@ export function App({ config }: { config: AppConfig }) {
         )}
 
         <aside className="side">
-          {selected ? (
+          {showAdmin && session?.isAdmin ? (
+            <AdminPanel
+              currentEmail={session.email}
+              onClose={() => setShowAdmin(false)}
+              onChanged={refresh}
+            />
+          ) : selected ? (
             <MeetingPanel
               meeting={selected}
+              showOwner={!session?.isPersonal}
               onChanged={refresh}
               onClose={() => setSelectedId(undefined)}
             />

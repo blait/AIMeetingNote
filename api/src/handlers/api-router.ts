@@ -12,21 +12,32 @@ import { PutObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { InvokeCommand, LambdaClient } from '@aws-sdk/client-lambda';
 import { ulid } from 'ulid';
-import { authenticate, Unauthorized } from '../lib/auth';
+import { authenticate, Forbidden, requireAdmin, Unauthorized } from '../lib/auth';
 import type { Caller } from '../lib/auth';
 import {
   deleteMeeting,
   getMeeting,
   keys,
-  listMeetings,
+  listMeetingsForTeams,
   putMeeting,
-  registerOwner,
+  registerTeam,
   updateMeeting,
 } from '../lib/ddb';
 import type { MeetingItem, TimeSource } from '../lib/ddb';
 import { renderDialogue } from '../lib/diarize';
 import type { DialogueTurn } from '../lib/diarize';
 import { resolveMediaFormat } from '../lib/media';
+import {
+  addToAdmins,
+  addToTeam,
+  deleteUser,
+  inviteUser,
+  listTeamGroups,
+  listUsers,
+  removeFromAdmins,
+  removeFromTeam,
+  UserError,
+} from '../lib/users';
 import { DATA_BUCKET, getJson, getText, putText, s3 } from '../lib/s3io';
 
 const lambda = new LambdaClient({});
@@ -104,8 +115,62 @@ export const handler = async (event: FunctionUrlEvent): Promise<Reply> => {
   try {
     const caller = await authenticate(event.headers);
 
+    if (method === 'GET' && path === '/session') return sessionRoute(caller);
     if (method === 'GET' && path === '/meetings') return await listRoute(caller, query);
     if (method === 'POST' && path === '/uploads') return await createUpload(caller, event);
+
+    // Everything below manages users, so it is admin-only.
+    if (path === '/admin/users' || path.startsWith('/admin/users/')) {
+      requireAdmin(caller);
+      if (method === 'GET' && path === '/admin/users') {
+        return json(200, { users: await listUsers(), teams: await listTeamGroups() });
+      }
+      if (method === 'POST' && path === '/admin/users') {
+        const body = parseBody<{ email?: string; teamId?: string; asAdmin?: boolean }>(event);
+        if (!body.email || !body.teamId) throw new BadRequest('email and teamId are required');
+        const user = await inviteUser({
+          email: body.email,
+          teamId: body.teamId,
+          asAdmin: body.asAdmin,
+        });
+        // Makes the new team visible to the scheduled reaper.
+        await registerTeam(body.teamId.trim().toLowerCase());
+        return json(201, { user });
+      }
+
+      const userMatch = /^\/admin\/users\/([^/]+)(\/[^/]+)?$/.exec(path);
+      if (userMatch) {
+        const username = decodeURIComponent(userMatch[1]!);
+        const sub = userMatch[2];
+
+        if (method === 'DELETE' && !sub) {
+          // Removing your own account would lock you out of administration.
+          if (username === caller.email) throw new BadRequest('본인 계정은 삭제할 수 없습니다');
+          await deleteUser(username);
+          return json(200, { message: 'Deleted', username });
+        }
+        if (method === 'POST' && sub === '/teams') {
+          const body = parseBody<{ teamId?: string; remove?: boolean }>(event);
+          if (!body.teamId) throw new BadRequest('teamId is required');
+          if (body.remove) await removeFromTeam(username, body.teamId);
+          else {
+            await addToTeam(username, body.teamId);
+            await registerTeam(body.teamId.trim().toLowerCase());
+          }
+          return json(200, { message: 'Updated' });
+        }
+        if (method === 'POST' && sub === '/admin') {
+          const body = parseBody<{ remove?: boolean }>(event);
+          if (body.remove) {
+            if (username === caller.email) throw new BadRequest('본인의 관리자 권한은 해제할 수 없습니다');
+            await removeFromAdmins(username);
+          } else {
+            await addToAdmins(username);
+          }
+          return json(200, { message: 'Updated' });
+        }
+      }
+    }
 
     const match = /^\/meetings\/([^/]+)(\/[^/]+)?$/.exec(path);
     if (match) {
@@ -125,6 +190,8 @@ export const handler = async (event: FunctionUrlEvent): Promise<Reply> => {
     return json(404, { message: `No route for ${method} ${path}` });
   } catch (err) {
     if (err instanceof Unauthorized) return json(401, { message: err.message });
+    if (err instanceof Forbidden) return json(403, { message: err.message });
+    if (err instanceof UserError) return json(400, { message: err.message });
     if (err instanceof BadRequest) return json(400, { message: err.message });
     if (err instanceof NotFound) return json(404, { message: err.message });
     console.error('Unhandled error', err);
@@ -132,11 +199,31 @@ export const handler = async (event: FunctionUrlEvent): Promise<Reply> => {
   }
 };
 
-/** Ownership check on every meeting route, so ids are not a capability. */
+/**
+ * Team membership check on every meeting route, so ids are not a capability.
+ *
+ * A 404 rather than a 403 on purpose: a caller outside the team should not be
+ * able to confirm that a given meeting id exists.
+ */
 async function requireOwnedMeeting(caller: Caller, meetingId: string): Promise<MeetingItem> {
   const meeting = await getMeeting(meetingId);
-  if (!meeting || meeting.owner !== caller.sub) throw new NotFound('Meeting not found');
+  if (!meeting) throw new NotFound('Meeting not found');
+  // Fall back to owner for records written before meetings had teams.
+  const teamId = meeting.teamId ?? `personal-${meeting.owner}`;
+  if (!caller.teams.includes(teamId)) throw new NotFound('Meeting not found');
   return meeting;
+}
+
+/** What the SPA needs to render itself: identity, teams, and admin status. */
+function sessionRoute(caller: Caller): Reply {
+  return json(200, {
+    sub: caller.sub,
+    email: caller.email,
+    teams: caller.teams.filter((t) => !t.startsWith('personal-')),
+    primaryTeam: caller.primaryTeam,
+    isPersonal: caller.primaryTeam.startsWith('personal-'),
+    isAdmin: caller.isAdmin,
+  });
 }
 
 /** Validates an ISO-8601 instant and normalizes it to UTC. */
@@ -155,7 +242,8 @@ async function listRoute(
   const from = query.from ? parseInstant(query.from, 'from') : new Date(now - 60 * dayMs).toISOString();
   const to = query.to ? parseInstant(query.to, 'to') : new Date(now + 60 * dayMs).toISOString();
 
-  return json(200, { meetings: await listMeetings(caller.sub, from, to) });
+  // Every team the caller belongs to, merged — this is what makes the calendar shared.
+  return json(200, { meetings: await listMeetingsForTeams(caller.teams, from, to) });
 }
 
 /**
@@ -210,9 +298,11 @@ async function createUpload(caller: Caller, event: FunctionUrlEvent): Promise<Re
 
   const item: MeetingItem = {
     ...keys.meeting(meetingId),
-    ...keys.gsi1(caller.sub, startUtc),
+    ...keys.gsi1(caller.primaryTeam, startUtc),
     meetingId,
+    teamId: caller.primaryTeam,
     owner: caller.sub,
+    ownerEmail: caller.email,
     status: 'PENDING_UPLOAD',
     originalFilename: body.filename,
     // Shown on the calendar until the note supplies a real title.
@@ -229,8 +319,8 @@ async function createUpload(caller: Caller, event: FunctionUrlEvent): Promise<Re
     updatedAt: nowIso,
   };
   await putMeeting(item);
-  // Makes this owner visible to the scheduled reaper.
-  await registerOwner(caller.sub);
+  // Makes this team visible to the scheduled reaper.
+  await registerTeam(caller.primaryTeam);
 
   const url = await getSignedUrl(
     s3,
@@ -277,7 +367,7 @@ async function patchRoute(meeting: MeetingItem, event: FunctionUrlEvent): Promis
     const duration = body.durationSec ?? meeting.durationSec;
     if (duration) patch.endUtc = new Date(Date.parse(startUtc) + duration * 1000).toISOString();
     // Moving the meeting moves its position in the calendar index.
-    Object.assign(patch, keys.gsi1(meeting.owner, startUtc));
+    Object.assign(patch, keys.gsi1(meeting.teamId ?? `personal-${meeting.owner}`, startUtc));
   }
 
   if (body.durationSec !== undefined) {

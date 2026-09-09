@@ -2,7 +2,7 @@
 
 회의를 브라우저에서 바로 녹음하거나 녹음 파일을 올리면, 전사(STT)하고 LLM으로 미팅노트를
 만들어 캘린더에 일정 블록으로 넣어 주는 도구. 블록을 클릭하면 전사문과 노트가 나온다.
-일·주·월 뷰를 제공한다.
+일·주·월 뷰를 제공하고, **팀 단위로 캘린더를 공유**한다.
 
 일정 제목은 전사 후 노트에서 자동으로 만들어진다. 외부 캘린더 연동은 없다 — 녹음 자체가
 캘린더 항목이다.
@@ -37,17 +37,48 @@ npm run deploy            # web 빌드 후 cdk deploy (predeploy 훅)
 
 출력값 `SiteUrl`이 접속 주소다.
 
-### 사용자 생성
+### 첫 관리자 만들기
 
-셀프 가입은 꺼져 있다(켜져 있으면 누구나 가입해 API 토큰을 얻을 수 있다).
+**셀프 가입은 없다.** 켜 두면 인터넷 누구나 가입해 님의 AWS 계정에 전사·LLM 비용을
+발생시킬 수 있다. 대신 관리자가 초대한다.
+
+첫 관리자만 CLI로 만들고, 이후 사용자는 웹의 "사용자 관리"에서 초대하면 된다.
 
 ```bash
-aws cognito-idp admin-create-user \
-  --user-pool-id <UserPoolId> \
+POOL=<UserPoolId>
+aws cognito-idp admin-create-user --user-pool-id $POOL \
   --username you@example.com \
   --user-attributes Name=email,Value=you@example.com Name=email_verified,Value=true \
   --temporary-password '<임시비밀번호>'
+
+# 관리자 권한과 소속 팀 부여
+aws cognito-idp create-group --user-pool-id $POOL --group-name admins
+aws cognito-idp create-group --user-pool-id $POOL --group-name team-myteam
+aws cognito-idp admin-add-user-to-group --user-pool-id $POOL \
+  --username you@example.com --group-name admins
+aws cognito-idp admin-add-user-to-group --user-pool-id $POOL \
+  --username you@example.com --group-name team-myteam
 ```
+
+### 팀과 권한
+
+팀은 Cognito 그룹이다(`team-<이름>`). 그룹 정보가 ID 토큰의 `cognito:groups` 클레임에
+실려 오므로, 요청마다 별도 조회 없이 접근 범위를 판정한다.
+
+- **같은 팀에 속한 사람은 서로의 회의·전사문·노트를 모두 본다.** 올린 사람 이름은
+  표시되지만 권한은 팀에서 나온다.
+- 팀이 없는 사용자는 자기만의 암묵적 개인 팀(`personal-<sub>`)을 갖는다. 공유가 아니라
+  비공유가 기본값이라는 뜻이다.
+- 한 사람이 여러 팀에 속할 수 있고, 캘린더에는 모든 소속 팀의 회의가 합쳐 보인다.
+  새 회의는 첫 번째 팀에 올라간다.
+- `admins` 그룹만 "사용자 관리" 화면과 `/api/admin/*` 를 쓸 수 있다.
+
+**사용자 초대**는 웹의 "사용자 관리"에서 이메일과 팀을 입력하면 된다. Cognito가 임시
+비밀번호가 담긴 메일을 직접 보내므로 메일 서버를 붙일 필요가 없다. 없는 팀 이름을 적으면
+팀이 생성된다.
+
+> Cognito 기본 발신자는 **하루 약 50통**으로 제한된다. 초대용으로는 충분하지만 그
+> 이상이 필요하면 SES를 연결해야 한다.
 
 ## 사용
 
@@ -83,6 +114,7 @@ npx cdk synth --quiet && python3 scripts/verify-template.py   # 템플릿 보안
 COGNITO_ID_TOKEN=$(...) scripts/verify-deployed.sh            # 실제 배포 접근 통제
 
 npx tsx web/test/time.manual.ts                               # KST 날짜/뷰 범위 계산
+scripts/verify-team-isolation.sh                              # 팀 격리·권한 경계
 npx tsx api/test/mvhd.manual.ts "New Recording 4.m4a"         # 녹음 시각 추출
 npx tsx api/test/diarize.manual.ts <transcribe-output.json>   # 화자분리 변환
 ```
@@ -116,6 +148,8 @@ $0.10 미만이며 전부 scale-to-zero다. 로그는 14일 후 만료된다.
   호출에서 실패한다. 업로드의 MIME 타입에서 도출한다.
 - **`datetime-local` 값을 `toISOString().slice(0,16)`으로 만들면 9시간 틀린다.**
   입력은 서울 벽시계 시각이므로 오프셋을 명시해 파싱해야 한다.
+- **팀 밖의 회의는 403이 아니라 404로 답한다.** 403은 "그 ID가 존재한다"는 정보를
+  흘리기 때문이다.
 - CloudFront와 Cognito Hosted UI 도메인은 공개 resolvable이다. 여기서 "퍼블릭 차단"은
   *퍼블릭 S3 없음 + 미인증 API 없음*을 뜻하고, URL이 추측 불가하다는 뜻이 아니다.
   정적 셸만 익명으로 받을 수 있고 데이터는 전부 토큰이 필요하다.

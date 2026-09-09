@@ -19,9 +19,34 @@ export type MeetingStatus =
   | 'DONE'
   | 'FAILED';
 
+/** Who the caller is, and what they may do. */
+export interface Session {
+  sub: string;
+  email?: string;
+  /** Shared teams; the implicit personal team is not listed. */
+  teams: string[];
+  primaryTeam: string;
+  /** True when the caller has no shared team, so uploads stay private. */
+  isPersonal: boolean;
+  isAdmin: boolean;
+}
+
+export interface ManagedUser {
+  username: string;
+  email?: string;
+  status?: string;
+  enabled?: boolean;
+  teams: string[];
+  isAdmin: boolean;
+}
+
 export interface MeetingSummary {
   meetingId: string;
   status: MeetingStatus;
+  /** Which team's calendar this sits on. */
+  teamId?: string;
+  /** Who uploaded it — display only; visibility follows the team. */
+  ownerEmail?: string;
   /** Generated from the note once transcription finishes. */
   title?: string;
   titleOverride?: string;
@@ -101,6 +126,10 @@ async function request(
 const asJson = async <T>(res: Response): Promise<T> => (await res.json()) as T;
 
 export const api = {
+  async session(): Promise<Session> {
+    return asJson(await request('/session'));
+  },
+
   async meetings(fromUtc: string, toUtc: string): Promise<{ meetings: MeetingSummary[] }> {
     const q = new URLSearchParams({ from: fromUtc, to: toUtc });
     return asJson(await request(`/meetings?${q}`));
@@ -153,6 +182,34 @@ export const api = {
 
   async regenerateNote(meetingId: string): Promise<void> {
     await request(`/meetings/${encodeURIComponent(meetingId)}/regenerate-note`, { method: 'POST' });
+  },
+
+  // ---- administration (admins group only; others get 403) ----
+
+  async adminUsers(): Promise<{ users: ManagedUser[]; teams: string[] }> {
+    return asJson(await request('/admin/users'));
+  },
+
+  async inviteUser(args: { email: string; teamId: string; asAdmin?: boolean }): Promise<void> {
+    await request('/admin/users', { method: 'POST', body: args });
+  },
+
+  async setUserTeam(username: string, teamId: string, remove = false): Promise<void> {
+    await request(`/admin/users/${encodeURIComponent(username)}/teams`, {
+      method: 'POST',
+      body: { teamId, remove },
+    });
+  },
+
+  async setUserAdmin(username: string, remove = false): Promise<void> {
+    await request(`/admin/users/${encodeURIComponent(username)}/admin`, {
+      method: 'POST',
+      body: { remove },
+    });
+  },
+
+  async deleteUser(username: string): Promise<void> {
+    await request(`/admin/users/${encodeURIComponent(username)}`, { method: 'DELETE' });
   },
 };
 

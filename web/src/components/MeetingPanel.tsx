@@ -7,6 +7,8 @@ import { StatusBadge } from './StatusBadge';
 
 interface Props {
   meeting: MeetingSummary;
+  /** True on a shared calendar, where "who uploaded this" is worth showing. */
+  showOwner?: boolean;
   onChanged: () => void;
   onClose: () => void;
 }
@@ -27,7 +29,7 @@ const TIME_SOURCE_LABEL: Record<string, string> = {
   upload: '업로드 시각 추정',
 };
 
-export function MeetingPanel({ meeting, onChanged, onClose }: Props) {
+export function MeetingPanel({ meeting, showOwner, onChanged, onClose }: Props) {
   const [tab, setTab] = useState<Tab>('note');
   const [note, setNote] = useState<string>();
   const [transcript, setTranscript] = useState<string>();
@@ -133,6 +135,9 @@ export function MeetingPanel({ meeting, onChanged, onClose }: Props) {
         </div>
         {meeting.attendees?.length ? (
           <div className="meta">참석자: {meeting.attendees.join(', ')}</div>
+        ) : null}
+        {showOwner && meeting.ownerEmail ? (
+          <div className="meta">올린 사람: {meeting.ownerEmail}</div>
         ) : null}
       </header>
 
