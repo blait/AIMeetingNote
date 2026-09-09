@@ -1,20 +1,18 @@
 /**
  * Triggered by EventBridge when an object lands under `uploads/`.
  *
- * Reads the real recording time out of the MP4 container, matches the recording
- * against cached calendar events, and starts the Transcribe job.
+ * Settles the meeting's place on the calendar (start time and duration) and
+ * starts the Transcribe job. The upload request already supplied a start time,
+ * so this only fills gaps: the duration, and a start time for files uploaded
+ * without one.
  */
 import { S3Client } from '@aws-sdk/client-s3';
-import { StartTranscriptionCommand } from './transcribe-client';
-import {
-  getMeeting,
-  keys,
-  listCalendarEvents,
-  updateMeeting,
-} from '../lib/ddb';
+import { startTranscription } from './transcribe-client';
+import { getMeeting, keys, updateMeeting } from '../lib/ddb';
+import type { MeetingItem, TimeSource } from '../lib/ddb';
+import { mayContainMvhd, resolveMediaFormat } from '../lib/media';
+import type { MediaFormat } from '../lib/media';
 import { readMp4Meta, s3ObjectSize, s3RangeReader } from '../lib/mp4meta';
-import { decideMatch, recordingInterval } from '../lib/match';
-import type { CalendarEventLike } from '../lib/match';
 
 const s3 = new S3Client({});
 const DATA_BUCKET = process.env.DATA_BUCKET!;
@@ -41,6 +39,50 @@ function meetingIdFromKey(key: string): string | undefined {
   return parts[0] === 'uploads' && parts[1] ? parts[1] : undefined;
 }
 
+/** Resolves start time and duration, preferring the most trustworthy source. */
+function settleTiming(
+  meeting: MeetingItem,
+  container: { creationUtc?: string; durationSec?: number },
+  uploadedAtMs: number,
+): { startUtc: string; endUtc: string; durationSec: number; timeSource: TimeSource } {
+  // The container is the only reliable source for how long the audio runs.
+  const durationSec = container.durationSec ?? meeting.durationSec ?? 0;
+
+  // A time the user picked, or that the recorder observed directly, outranks
+  // anything inferred from the file.
+  if (meeting.timeSource === 'user' || meeting.timeSource === 'recorder') {
+    const startMs = Date.parse(meeting.startUtc);
+    return {
+      startUtc: new Date(startMs).toISOString(),
+      endUtc: new Date(startMs + durationSec * 1000).toISOString(),
+      durationSec,
+      timeSource: meeting.timeSource,
+    };
+  }
+
+  // Otherwise fall back to the container's own timestamp. Never file mtime:
+  // that records when the file was copied, which on the sample recording was
+  // four days after the meeting.
+  if (container.creationUtc) {
+    const startMs = Date.parse(container.creationUtc);
+    return {
+      startUtc: new Date(startMs).toISOString(),
+      endUtc: new Date(startMs + durationSec * 1000).toISOString(),
+      durationSec,
+      timeSource: 'mvhd',
+    };
+  }
+
+  // Weakest case: assume the upload followed the recording immediately.
+  const startMs = uploadedAtMs - durationSec * 1000;
+  return {
+    startUtc: new Date(startMs).toISOString(),
+    endUtc: new Date(uploadedAtMs).toISOString(),
+    durationSec,
+    timeSource: 'upload',
+  };
+}
+
 export const handler = async (event: S3ObjectCreatedEvent): Promise<void> => {
   const key = decodeKey(event.detail.object.key);
   const meetingId = meetingIdFromKey(key);
@@ -54,50 +96,37 @@ export const handler = async (event: S3ObjectCreatedEvent): Promise<void> => {
     console.error(`No meeting record for ${meetingId}; key=${key}`);
     return;
   }
-  // The presign path already created the record, so a repeat event (EventBridge
-  // can deliver more than once) must not restart a running job.
+  // EventBridge can deliver more than once; a repeat must not restart a job.
   if (meeting.status !== 'PENDING_UPLOAD' && meeting.status !== 'FAILED') {
     console.log(`Meeting ${meetingId} already at ${meeting.status}; skipping`);
     return;
   }
 
   const uploadedAtMs = Date.now();
+  const mediaFormat: MediaFormat | undefined =
+    (meeting.mediaFormat as MediaFormat | undefined) ?? resolveMediaFormat(undefined, key);
 
-  // Recording time comes from the container, never from file metadata: on the
-  // sample recording, mtime was four days later than the actual session.
-  let mvhdUtc: string | undefined;
-  let durationSec: number | undefined;
-  try {
-    const size = event.detail.object.size ?? (await s3ObjectSize(s3, DATA_BUCKET, key));
-    const meta = await readMp4Meta(s3RangeReader(s3, DATA_BUCKET, key), size);
-    mvhdUtc = meta.creationUtc;
-    durationSec = meta.durationSec;
-    console.log(`Container metadata: creation=${mvhdUtc} duration=${durationSec}`);
-  } catch (err) {
-    // A parse failure is recoverable — we fall back to upload time — so log and
-    // continue rather than failing the whole ingest.
-    console.warn(`Could not parse container metadata for ${key}: ${(err as Error).message}`);
+  if (!mediaFormat) {
+    const reason = `Unsupported media format for ${key}`;
+    console.error(reason);
+    await updateMeeting(meetingId, { status: 'FAILED', failureReason: reason });
+    return;
   }
 
-  const rec = recordingInterval({
-    mvhdUtc,
-    durationSec: durationSec ?? 0,
-    userHintUtc: meeting.recStartUtc && meeting.timeSource === 'user' ? meeting.recStartUtc : undefined,
-    uploadedAtMs,
-  });
+  // Only MP4-family containers carry an mvhd atom worth reading.
+  let container: { creationUtc?: string; durationSec?: number } = {};
+  if (mayContainMvhd(mediaFormat)) {
+    try {
+      const size = event.detail.object.size ?? (await s3ObjectSize(s3, DATA_BUCKET, key));
+      container = await readMp4Meta(s3RangeReader(s3, DATA_BUCKET, key), size);
+      console.log(`Container metadata: ${JSON.stringify(container)}`);
+    } catch (err) {
+      // Recoverable: the timing falls back to what the user supplied.
+      console.warn(`Could not parse container metadata for ${key}: ${(err as Error).message}`);
+    }
+  }
 
-  // Match against a window around the recording rather than the whole calendar.
-  const windowMs = 24 * 60 * 60 * 1000;
-  const events = (await listCalendarEvents(
-    meeting.owner,
-    new Date(rec.startMs - windowMs).toISOString(),
-    new Date(rec.endMs + windowMs).toISOString(),
-  )) as CalendarEventLike[];
-
-  const match = decideMatch(rec, events);
-  const matchedEvent = match.calendarEventId
-    ? events.find((e) => e.eventId === match.calendarEventId)
-    : undefined;
+  const timing = settleTiming(meeting, container, uploadedAtMs);
 
   const attempt = (meeting.attempt ?? 0) + 1;
   // Job names must be unique per account, so a retry gets a fresh suffix.
@@ -106,36 +135,29 @@ export const handler = async (event: S3ObjectCreatedEvent): Promise<void> => {
   await updateMeeting(meetingId, {
     status: 'TRANSCRIBING',
     audioKey: key,
-    recStartUtc: new Date(rec.startMs).toISOString(),
-    recEndUtc: new Date(rec.endMs).toISOString(),
-    durationSec: durationSec ?? 0,
-    timeSource: rec.source,
+    mediaFormat,
+    startUtc: timing.startUtc,
+    endUtc: timing.endUtc,
+    durationSec: timing.durationSec,
+    timeSource: timing.timeSource,
     uploadedAtMs,
-    matchStatus: match.status,
-    matchScore: match.score,
-    matchCandidates: match.candidates,
-    matchNote: match.note,
-    calendarEventId: match.calendarEventId,
-    title: matchedEvent?.summary ?? meeting.title ?? meeting.originalFilename,
     jobName,
     attempt,
     failureReason: undefined,
-    // GSI keys must be refreshed now that the true recording time is known.
-    ...keys.gsi1(meeting.owner, new Date(rec.startMs).toISOString()),
-    ...(match.calendarEventId
-      ? keys.gsi2(meeting.owner, match.calendarEventId, meetingId)
-      : {}),
+    // The calendar index key must reflect the settled start time.
+    ...keys.gsi1(meeting.owner, timing.startUtc),
   });
 
-  await StartTranscriptionCommand({
+  await startTranscription({
     jobName,
     mediaUri: `s3://${DATA_BUCKET}/${key}`,
+    mediaFormat,
     outputBucket: DATA_BUCKET,
     outputKey: `raw-transcripts/${meetingId}.json`,
   });
 
   console.log(
-    `Started ${jobName}; match=${match.status} event=${match.calendarEventId ?? '-'} ` +
-      `timeSource=${rec.source}`,
+    `Started ${jobName}: format=${mediaFormat} start=${timing.startUtc} ` +
+      `duration=${timing.durationSec}s source=${timing.timeSource}`,
   );
 };

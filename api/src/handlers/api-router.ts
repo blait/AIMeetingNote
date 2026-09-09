@@ -11,41 +11,25 @@
 import { PutObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { InvokeCommand, LambdaClient } from '@aws-sdk/client-lambda';
-import { randomUUID } from 'node:crypto';
 import { ulid } from 'ulid';
 import { authenticate, Unauthorized } from '../lib/auth';
 import type { Caller } from '../lib/auth';
 import {
-  allCalendarEvents,
-  consumeOauthState,
-  getGoogleLink,
+  deleteMeeting,
   getMeeting,
   keys,
-  listCalendarEvents,
   listMeetings,
-  putGoogleLink,
   putMeeting,
-  putOauthState,
   registerOwner,
   updateMeeting,
 } from '../lib/ddb';
-import type { MeetingItem } from '../lib/ddb';
+import type { MeetingItem, TimeSource } from '../lib/ddb';
 import { renderDialogue } from '../lib/diarize';
 import type { DialogueTurn } from '../lib/diarize';
-import {
-  accessTokenFromRefresh,
-  buildAuthUrl,
-  exchangeCode,
-  NeedsReconnect,
-  primaryCalendarEmail,
-  readSecret,
-  writeRefreshToken,
-} from '../lib/google';
+import { resolveMediaFormat } from '../lib/media';
 import { DATA_BUCKET, getJson, getText, putText, s3 } from '../lib/s3io';
-import { runtimeConfig } from '../lib/runtime-config';
 
 const lambda = new LambdaClient({});
-const CALENDAR_SYNC_FN = process.env.CALENDAR_SYNC_FUNCTION_NAME!;
 const SUMMARIZE_FN = process.env.SUMMARIZE_FUNCTION_NAME!;
 
 /**
@@ -58,7 +42,6 @@ interface FunctionUrlEvent {
   requestContext: { http: { method: string; path: string } };
   headers: Record<string, string | undefined>;
   rawPath?: string;
-  rawQueryString?: string;
   queryStringParameters?: Record<string, string | undefined>;
   body?: string;
   isBase64Encoded?: boolean;
@@ -82,11 +65,8 @@ const text = (statusCode: number, body: string, contentType: string): Reply => (
   body,
 });
 
-const redirect = (location: string): Reply => ({
-  statusCode: 302,
-  headers: { Location: location, 'Cache-Control': 'no-store' },
-  body: '',
-});
+class BadRequest extends Error {}
+class NotFound extends Error {}
 
 /** Makes an upload key safe: the sample file is literally `New Recording 4.m4a`. */
 export function slugifyFilename(name: string): string {
@@ -115,9 +95,6 @@ function parseBody<T>(event: FunctionUrlEvent): T {
   }
 }
 
-class BadRequest extends Error {}
-class NotFound extends Error {}
-
 export const handler = async (event: FunctionUrlEvent): Promise<Reply> => {
   const method = event.requestContext.http.method;
   // Strip the /api prefix that CloudFront forwards verbatim.
@@ -125,31 +102,22 @@ export const handler = async (event: FunctionUrlEvent): Promise<Reply> => {
   const query = event.queryStringParameters ?? {};
 
   try {
-    // The OAuth callback is a top-level browser navigation from Google, so it
-    // cannot carry our auth header. It is secured by the one-time `state`.
-    if (method === 'GET' && path === '/google/oauth2/callback') {
-      return await googleCallback(query);
-    }
-
     const caller = await authenticate(event.headers);
 
-    if (method === 'GET' && path === '/meetings') return await listMeetingsRoute(caller, query);
-    if (method === 'GET' && path === '/calendar') return await calendarRoute(caller, query);
-    if (method === 'POST' && path === '/calendar/sync') return await syncNow(caller);
+    if (method === 'GET' && path === '/meetings') return await listRoute(caller, query);
     if (method === 'POST' && path === '/uploads') return await createUpload(caller, event);
-    if (method === 'GET' && path === '/google/status') return await googleStatus(caller);
-    if (method === 'GET' && path === '/google/oauth2/start') return await googleStart(caller);
 
-    const meetingMatch = /^\/meetings\/([^/]+)(\/[^/]+)?$/.exec(path);
-    if (meetingMatch) {
-      const meetingId = decodeURIComponent(meetingMatch[1]!);
-      const sub = meetingMatch[2];
+    const match = /^\/meetings\/([^/]+)(\/[^/]+)?$/.exec(path);
+    if (match) {
+      const meetingId = decodeURIComponent(match[1]!);
+      const sub = match[2];
       const meeting = await requireOwnedMeeting(caller, meetingId);
 
       if (method === 'GET' && !sub) return json(200, meeting);
+      if (method === 'DELETE' && !sub) return await deleteRoute(meeting);
       if (method === 'GET' && sub === '/transcript') return await transcriptRoute(meeting);
       if (method === 'GET' && sub === '/note') return await noteRoute(meeting);
-      if (method === 'POST' && sub === '/attach') return await attachRoute(caller, meeting, event);
+      if (method === 'PATCH' && !sub) return await patchRoute(meeting, event);
       if (method === 'POST' && sub === '/speakers') return await speakersRoute(meeting, event);
       if (method === 'POST' && sub === '/regenerate-note') return await regenerateRoute(meeting);
     }
@@ -171,61 +139,23 @@ async function requireOwnedMeeting(caller: Caller, meetingId: string): Promise<M
   return meeting;
 }
 
-function rangeFromQuery(query: Record<string, string | undefined>): { from: string; to: string } {
+/** Validates an ISO-8601 instant and normalizes it to UTC. */
+function parseInstant(value: string, field: string): string {
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) throw new BadRequest(`${field} must be an ISO-8601 instant`);
+  return new Date(ms).toISOString();
+}
+
+async function listRoute(
+  caller: Caller,
+  query: Record<string, string | undefined>,
+): Promise<Reply> {
   const now = Date.now();
   const dayMs = 24 * 60 * 60 * 1000;
-  const from = query.from ?? new Date(now - 60 * dayMs).toISOString();
-  const to = query.to ?? new Date(now + 60 * dayMs).toISOString();
-  if (!Number.isFinite(Date.parse(from)) || !Number.isFinite(Date.parse(to))) {
-    throw new BadRequest('from/to must be ISO-8601 instants');
-  }
-  return { from, to };
-}
+  const from = query.from ? parseInstant(query.from, 'from') : new Date(now - 60 * dayMs).toISOString();
+  const to = query.to ? parseInstant(query.to, 'to') : new Date(now + 60 * dayMs).toISOString();
 
-async function listMeetingsRoute(
-  caller: Caller,
-  query: Record<string, string | undefined>,
-): Promise<Reply> {
-  const { from, to } = rangeFromQuery(query);
-  const meetings = await listMeetings(caller.sub, from, to);
-  return json(200, { meetings });
-}
-
-/** Calendar events for a range, each with any recordings attached to it. */
-async function calendarRoute(
-  caller: Caller,
-  query: Record<string, string | undefined>,
-): Promise<Reply> {
-  const { from, to } = rangeFromQuery(query);
-  const [events, meetings] = await Promise.all([
-    listCalendarEvents(caller.sub, from, to),
-    listMeetings(caller.sub, from, to),
-  ]);
-
-  const byEvent = new Map<string, MeetingItem[]>();
-  for (const m of meetings) {
-    if (!m.calendarEventId) continue;
-    const list = byEvent.get(m.calendarEventId) ?? [];
-    list.push(m);
-    byEvent.set(m.calendarEventId, list);
-  }
-
-  return json(200, {
-    events: events.map((e) => ({ ...e, meetings: byEvent.get(e.eventId) ?? [] })),
-    // Recordings with no home yet, for the unmatched tray.
-    unmatched: meetings.filter((m) => !m.calendarEventId),
-  });
-}
-
-async function syncNow(caller: Caller): Promise<Reply> {
-  await lambda.send(
-    new InvokeCommand({
-      FunctionName: CALENDAR_SYNC_FN,
-      InvocationType: 'Event',
-      Payload: Buffer.from(JSON.stringify({ owner: caller.sub })),
-    }),
-  );
-  return json(202, { message: 'Sync started' });
+  return json(200, { meetings: await listMeetings(caller.sub, from, to) });
 }
 
 /**
@@ -236,37 +166,70 @@ async function syncNow(caller: Caller): Promise<Reply> {
  * signature and the upload fails with SignatureDoesNotMatch.
  */
 async function createUpload(caller: Caller, event: FunctionUrlEvent): Promise<Reply> {
-  const body = parseBody<{ filename?: string; contentType?: string; recordedAtHint?: string }>(event);
+  const body = parseBody<{
+    filename?: string;
+    contentType?: string;
+    /** The meeting's start instant, to the minute. */
+    startUtc?: string;
+    /** Known up front only for in-browser recordings. */
+    durationSec?: number;
+    title?: string;
+    attendees?: string[];
+    /** 'recorder' when captured in the browser, 'user' when picked in the form. */
+    timeSource?: TimeSource;
+  }>(event);
+
   if (!body.filename) throw new BadRequest('filename is required');
 
   const contentType = body.contentType?.trim() || 'application/octet-stream';
+  const mediaFormat = resolveMediaFormat(contentType, body.filename);
+  if (!mediaFormat) {
+    throw new BadRequest(
+      `Unsupported audio format (${contentType}). Supported: mp3, mp4, m4a, wav, flac, ogg, webm, amr`,
+    );
+  }
+
   const meetingId = ulid();
   const key = `uploads/${meetingId}/${slugifyFilename(body.filename)}`;
   const nowIso = new Date().toISOString();
 
-  let hintUtc: string | undefined;
-  if (body.recordedAtHint) {
-    const ms = Date.parse(body.recordedAtHint);
-    if (!Number.isFinite(ms)) throw new BadRequest('recordedAtHint must be ISO-8601');
-    hintUtc = new Date(ms).toISOString();
-  }
+  // A time supplied here is authoritative; ingest only fills the duration in.
+  const timeSource: TimeSource =
+    body.timeSource === 'recorder' ? 'recorder' : body.startUtc ? 'user' : 'upload';
+  const startUtc = body.startUtc ? parseInstant(body.startUtc, 'startUtc') : nowIso;
+
+  const durationSec =
+    typeof body.durationSec === 'number' && body.durationSec > 0 ? body.durationSec : undefined;
+
+  const attendees = (body.attendees ?? [])
+    .map((a) => a.trim())
+    .filter(Boolean)
+    .slice(0, 40);
+
+  const title = body.title?.trim() || undefined;
 
   const item: MeetingItem = {
     ...keys.meeting(meetingId),
-    // Sorted by recording time; a placeholder until ingest reads the container.
-    ...keys.gsi1(caller.sub, hintUtc ?? nowIso),
+    ...keys.gsi1(caller.sub, startUtc),
     meetingId,
     owner: caller.sub,
     status: 'PENDING_UPLOAD',
     originalFilename: body.filename,
-    title: body.filename,
+    // Shown on the calendar until the note supplies a real title.
+    title: title ?? body.filename,
+    titleOverride: title,
+    startUtc,
+    endUtc: durationSec ? new Date(Date.parse(startUtc) + durationSec * 1000).toISOString() : undefined,
+    durationSec,
+    timeSource,
+    attendees: attendees.length ? attendees : undefined,
     audioKey: key,
-    ...(hintUtc ? { recStartUtc: hintUtc, timeSource: 'user' } : {}),
+    mediaFormat,
     createdAt: nowIso,
     updatedAt: nowIso,
   };
   await putMeeting(item);
-  // Makes this owner visible to the scheduled reaper even if Google is never connected.
+  // Makes this owner visible to the scheduled reaper.
   await registerOwner(caller.sub);
 
   const url = await getSignedUrl(
@@ -275,7 +238,7 @@ async function createUpload(caller: Caller, event: FunctionUrlEvent): Promise<Re
     { expiresIn: PRESIGN_EXPIRY_SEC },
   );
 
-  return json(201, { meetingId, key, url, contentType, expiresIn: PRESIGN_EXPIRY_SEC });
+  return json(201, { meetingId, key, url, contentType, mediaFormat, expiresIn: PRESIGN_EXPIRY_SEC });
 }
 
 async function transcriptRoute(meeting: MeetingItem): Promise<Reply> {
@@ -288,27 +251,62 @@ async function noteRoute(meeting: MeetingItem): Promise<Reply> {
   return text(200, await getText(meeting.noteKey), 'text/markdown; charset=utf-8');
 }
 
-/** Manual mapping, for when auto-matching found nothing or was ambiguous. */
-async function attachRoute(
-  caller: Caller,
-  meeting: MeetingItem,
-  event: FunctionUrlEvent,
-): Promise<Reply> {
-  const body = parseBody<{ calendarEventId?: string }>(event);
-  if (!body.calendarEventId) throw new BadRequest('calendarEventId is required');
+/** Edits the calendar entry: title, time, attendees, free-text notes. */
+async function patchRoute(meeting: MeetingItem, event: FunctionUrlEvent): Promise<Reply> {
+  const body = parseBody<{
+    title?: string;
+    startUtc?: string;
+    durationSec?: number;
+    attendees?: string[];
+    notes?: string;
+  }>(event);
 
-  const events = await allCalendarEvents(caller.sub);
-  const target = events.find((e) => e.eventId === body.calendarEventId);
-  if (!target) throw new NotFound('Calendar event not found');
+  const patch: Partial<MeetingItem> = {};
 
-  await updateMeeting(meeting.meetingId, {
-    calendarEventId: target.eventId,
-    title: target.summary ?? meeting.title,
-    matchStatus: 'MATCHED',
-    matchNote: 'manual',
-    ...keys.gsi2(caller.sub, target.eventId, meeting.meetingId),
-  });
-  return json(200, { message: 'Attached', calendarEventId: target.eventId });
+  if (body.title !== undefined) {
+    const title = body.title.trim();
+    // An explicit title must survive note regeneration, hence the override.
+    patch.titleOverride = title || undefined;
+    patch.title = title || meeting.originalFilename;
+  }
+
+  if (body.startUtc !== undefined) {
+    const startUtc = parseInstant(body.startUtc, 'startUtc');
+    patch.startUtc = startUtc;
+    patch.timeSource = 'user';
+    const duration = body.durationSec ?? meeting.durationSec;
+    if (duration) patch.endUtc = new Date(Date.parse(startUtc) + duration * 1000).toISOString();
+    // Moving the meeting moves its position in the calendar index.
+    Object.assign(patch, keys.gsi1(meeting.owner, startUtc));
+  }
+
+  if (body.durationSec !== undefined) {
+    if (body.durationSec <= 0) throw new BadRequest('durationSec must be positive');
+    patch.durationSec = body.durationSec;
+    const start = patch.startUtc ?? meeting.startUtc;
+    patch.endUtc = new Date(Date.parse(start) + body.durationSec * 1000).toISOString();
+  }
+
+  if (body.attendees !== undefined) {
+    const attendees = body.attendees.map((a) => a.trim()).filter(Boolean).slice(0, 40);
+    patch.attendees = attendees.length ? attendees : undefined;
+  }
+
+  if (body.notes !== undefined) patch.notes = body.notes.slice(0, 4000) || undefined;
+
+  if (Object.keys(patch).length === 0) throw new BadRequest('Nothing to update');
+
+  await updateMeeting(meeting.meetingId, patch);
+  return json(200, { message: 'Updated', ...patch });
+}
+
+/**
+ * Removes the meeting record. The S3 objects are left to their lifecycle rules
+ * rather than deleted here, so a mistaken click stays recoverable.
+ */
+async function deleteRoute(meeting: MeetingItem): Promise<Reply> {
+  await deleteMeeting(meeting.meetingId);
+  return json(200, { message: 'Deleted', meetingId: meeting.meetingId });
 }
 
 /** Renames speakers and re-renders the dialogue with the new labels. */
@@ -340,94 +338,4 @@ async function regenerateRoute(meeting: MeetingItem): Promise<Reply> {
     }),
   );
   return json(202, { message: 'Regenerating note' });
-}
-
-async function siteOrigin(): Promise<string> {
-  return (await runtimeConfig()).siteOrigin;
-}
-
-async function callbackUri(): Promise<string> {
-  return `${await siteOrigin()}/api/google/oauth2/callback`;
-}
-
-async function googleStatus(caller: Caller): Promise<Reply> {
-  const link = await getGoogleLink(caller.sub);
-  if (!link) return json(200, { status: 'DISCONNECTED' });
-
-  // Probe the token so the UI reflects reality rather than a stale flag.
-  if (link.status === 'CONNECTED') {
-    try {
-      const secret = await readSecret();
-      await accessTokenFromRefresh(secret);
-    } catch (err) {
-      if (err instanceof NeedsReconnect) {
-        await putGoogleLink({ ...link, owner: caller.sub, status: 'NEEDS_RECONNECT' });
-        return json(200, { status: 'NEEDS_RECONNECT', email: link.email });
-      }
-    }
-  }
-  return json(200, { status: link.status, email: link.email });
-}
-
-/**
- * Starts consent. This route is authenticated, which is what makes the `state`
- * meaningful: it records who is connecting so the unauthenticated callback can
- * attach the token to the right user.
- */
-async function googleStart(caller: Caller): Promise<Reply> {
-  const secret = await readSecret();
-  const state = randomUUID();
-  await putOauthState(state, caller.sub);
-  return json(200, {
-    url: buildAuthUrl({ clientId: secret.clientId, redirectUri: await callbackUri(), state }),
-  });
-}
-
-async function googleCallback(query: Record<string, string | undefined>): Promise<Reply> {
-  const origin = await siteOrigin();
-
-  if (query.error) return redirect(`${origin}/?google=error&reason=${encodeURIComponent(query.error)}`);
-  if (!query.code || !query.state) {
-    return redirect(`${origin}/?google=error&reason=missing_code_or_state`);
-  }
-
-  // Single-use: a replayed state has already been deleted and yields no owner.
-  const owner = await consumeOauthState(query.state);
-  if (!owner) return redirect(`${origin}/?google=error&reason=invalid_state`);
-
-  try {
-    const secret = await readSecret();
-    const { refreshToken, accessToken } = await exchangeCode({
-      code: query.code,
-      redirectUri: await callbackUri(),
-      secret,
-    });
-    await writeRefreshToken(refreshToken);
-
-    const email = await primaryCalendarEmail(accessToken);
-    await putGoogleLink({
-      owner,
-      email,
-      status: 'CONNECTED',
-      connectedAt: new Date().toISOString(),
-    });
-    // Lets the scheduled sync find this owner without a redeploy.
-    await registerOwner(owner);
-
-    // Kick off the first sync so the calendar is populated on return.
-    await lambda.send(
-      new InvokeCommand({
-        FunctionName: CALENDAR_SYNC_FN,
-        InvocationType: 'Event',
-        Payload: Buffer.from(JSON.stringify({ owner, full: true })),
-      }),
-    );
-
-    return redirect(`${origin}/?google=connected`);
-  } catch (err) {
-    console.error('OAuth callback failed', err);
-    return redirect(
-      `${origin}/?google=error&reason=${encodeURIComponent((err as Error).message.slice(0, 120))}`,
-    );
-  }
 }

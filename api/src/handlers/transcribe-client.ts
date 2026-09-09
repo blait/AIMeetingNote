@@ -5,6 +5,7 @@ import {
   TranscribeClient,
 } from '@aws-sdk/client-transcribe';
 import type { LanguageCode } from '@aws-sdk/client-transcribe';
+import type { MediaFormat } from '../lib/media';
 
 const client = new TranscribeClient({});
 
@@ -14,9 +15,10 @@ const LANGUAGE_CODE = (process.env.TRANSCRIBE_LANGUAGE ?? 'ko-KR') as LanguageCo
 /** Transcribe accepts 2–10 for batch diarization; 10 unless the count is known. */
 const MAX_SPEAKERS = 10;
 
-export async function StartTranscriptionCommand(args: {
+export async function startTranscription(args: {
   jobName: string;
   mediaUri: string;
+  mediaFormat: MediaFormat;
   outputBucket: string;
   outputKey: string;
 }): Promise<void> {
@@ -24,8 +26,8 @@ export async function StartTranscriptionCommand(args: {
     new StartTranscriptionJobCommand({
       TranscriptionJobName: args.jobName,
       LanguageCode: LANGUAGE_CODE,
-      // `m4a` is a supported MediaFormat, so no server-side transcoding is needed.
-      MediaFormat: 'm4a',
+      // Derived from the upload: browser recordings are webm or mp4, never m4a.
+      MediaFormat: args.mediaFormat,
       Media: { MediaFileUri: args.mediaUri },
       OutputBucketName: args.outputBucket,
       OutputKey: args.outputKey,

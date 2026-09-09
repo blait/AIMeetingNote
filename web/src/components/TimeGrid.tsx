@@ -1,0 +1,171 @@
+/**
+ * The day and week views: an hour-ruled grid with meeting blocks placed and
+ * sized by their actual start time and duration, like Outlook.
+ *
+ * Blocks are absolutely positioned within each day column; overlapping meetings
+ * are laid out side by side so neither is hidden.
+ */
+import { useMemo } from 'react';
+import type { MeetingSummary } from '../api';
+import { DAY_MS, dayStartUtc, kstDayKey, kstTime, minutesIntoDay } from '../time';
+import type { DayCell } from '../time';
+import { StatusBadge } from './StatusBadge';
+
+/** Pixels per hour. Tall enough that a 30-minute meeting is still readable. */
+const HOUR_PX = 48;
+/** Blocks shorter than this get padded so the title stays legible. */
+const MIN_BLOCK_MIN = 24;
+
+const WEEKDAY_NAMES = ['일', '월', '화', '수', '목', '금', '토'];
+
+interface Props {
+  days: DayCell[];
+  meetings: MeetingSummary[];
+  selectedId?: string;
+  onSelect: (meeting: MeetingSummary) => void;
+}
+
+interface Placed {
+  meeting: MeetingSummary;
+  topMin: number;
+  heightMin: number;
+  /** Horizontal slot among mutually overlapping blocks. */
+  column: number;
+  columns: number;
+}
+
+/**
+ * Assigns overlapping meetings to side-by-side columns.
+ *
+ * Meetings are swept in start order; a block reuses the first column whose last
+ * occupant has already ended. Blocks that overlap therefore never share a
+ * column, and a run of mutually overlapping blocks all report the same width.
+ */
+function place(meetings: MeetingSummary[], dayKey: string): Placed[] {
+  const start = dayStartUtc(dayKey);
+  const end = start + DAY_MS;
+
+  const spans = meetings
+    .map((meeting) => {
+      const from = Date.parse(meeting.startUtc);
+      const to = from + (meeting.durationSec ?? 0) * 1000;
+      // Clip to this day so a meeting crossing midnight renders in both columns.
+      const clippedFrom = Math.max(from, start);
+      const clippedTo = Math.min(Math.max(to, from + 60_000), end);
+      return {
+        meeting,
+        topMin: (clippedFrom - start) / 60_000,
+        heightMin: Math.max((clippedTo - clippedFrom) / 60_000, MIN_BLOCK_MIN),
+      };
+    })
+    .sort((a, b) => a.topMin - b.topMin);
+
+  const placed: Placed[] = [];
+  // Each cluster is a run of blocks that transitively overlap.
+  let cluster: Placed[] = [];
+  let clusterEnd = -Infinity;
+  const columnEnds: number[] = [];
+
+  const flush = () => {
+    const width = columnEnds.length;
+    for (const item of cluster) item.columns = width;
+    placed.push(...cluster);
+    cluster = [];
+    columnEnds.length = 0;
+    clusterEnd = -Infinity;
+  };
+
+  for (const span of spans) {
+    if (span.topMin >= clusterEnd && cluster.length) flush();
+
+    let column = columnEnds.findIndex((endMin) => endMin <= span.topMin);
+    if (column === -1) {
+      column = columnEnds.length;
+      columnEnds.push(0);
+    }
+    const spanEnd = span.topMin + span.heightMin;
+    columnEnds[column] = spanEnd;
+    clusterEnd = Math.max(clusterEnd, spanEnd);
+    cluster.push({ ...span, column, columns: 1 });
+  }
+  if (cluster.length) flush();
+
+  return placed;
+}
+
+export function TimeGrid({ days, meetings, selectedId, onSelect }: Props) {
+  const byDay = useMemo(() => {
+    const map = new Map<string, MeetingSummary[]>();
+    for (const m of meetings) {
+      const key = kstDayKey(m.startUtc);
+      const list = map.get(key) ?? [];
+      list.push(m);
+      map.set(key, list);
+    }
+    return map;
+  }, [meetings]);
+
+  const nowMin = minutesIntoDay(new Date().toISOString());
+  const todayKey = kstDayKey(Date.now());
+
+  return (
+    <div className={`timegrid ${days.length === 1 ? 'single' : ''}`}>
+      <div className="tg-head">
+        <div className="tg-gutter" />
+        {days.map((d) => (
+          <div key={d.key} className={`tg-day-head ${d.isToday ? 'today' : ''}`}>
+            <span className={`dow w${d.weekday}`}>{WEEKDAY_NAMES[d.weekday]}</span>
+            <span className="dnum">{d.dayOfMonth}</span>
+          </div>
+        ))}
+      </div>
+
+      <div className="tg-body" style={{ height: `${24 * HOUR_PX}px` }}>
+        <div className="tg-gutter">
+          {Array.from({ length: 24 }, (_, h) => (
+            <div key={h} className="tg-hour-label" style={{ height: `${HOUR_PX}px` }}>
+              {/* Midnight needs no label; the date header already says which day. */}
+              {h > 0 && <span>{String(h).padStart(2, '0')}:00</span>}
+            </div>
+          ))}
+        </div>
+
+        {days.map((d) => {
+          const placed = place(byDay.get(d.key) ?? [], d.key);
+          return (
+            <div key={d.key} className={`tg-col ${d.isToday ? 'today' : ''}`}>
+              {Array.from({ length: 24 }, (_, h) => (
+                <div key={h} className="tg-slot" style={{ height: `${HOUR_PX}px` }} />
+              ))}
+
+              {d.key === todayKey && (
+                <div className="tg-now" style={{ top: `${(nowMin / 60) * HOUR_PX}px` }} />
+              )}
+
+              {placed.map(({ meeting, topMin, heightMin, column, columns }) => (
+                <button
+                  key={meeting.meetingId}
+                  className={`tg-block s-${meeting.status.toLowerCase()} ${
+                    selectedId === meeting.meetingId ? 'sel' : ''
+                  }`}
+                  style={{
+                    top: `${(topMin / 60) * HOUR_PX}px`,
+                    height: `${(heightMin / 60) * HOUR_PX}px`,
+                    left: `calc(${(column / columns) * 100}% + 2px)`,
+                    width: `calc(${100 / columns}% - 4px)`,
+                  }}
+                  onClick={() => onSelect(meeting)}
+                  title={`${kstTime(meeting.startUtc)} ${meeting.title ?? ''}`}
+                >
+                  <span className="tg-block-time">{kstTime(meeting.startUtc)}</span>
+                  <span className="tg-block-title">{meeting.title ?? '(제목 생성 중)'}</span>
+                  {meeting.status !== 'DONE' && <StatusBadge status={meeting.status} compact />}
+                </button>
+              ))}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}

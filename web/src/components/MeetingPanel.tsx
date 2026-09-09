@@ -1,33 +1,56 @@
-/** Detail panel: transcript, generated note, speaker renaming, manual attach. */
-import { useEffect, useMemo, useState } from 'react';
+/** Detail panel: transcript, generated note, speaker naming, and schedule edits. */
+import { useEffect, useState } from 'react';
 import { api, ApiError } from '../api';
-import type { CalendarEvent, MeetingSummary } from '../api';
-import { formatDuration, kstDateTime } from '../time';
+import type { MeetingSummary } from '../api';
+import { formatDuration, fromLocalInputValue, kstDateTime, toLocalInputValue } from '../time';
 import { StatusBadge } from './StatusBadge';
 
 interface Props {
   meeting: MeetingSummary;
-  /** Candidate events for manual attachment when auto-matching came up short. */
-  events: CalendarEvent[];
   onChanged: () => void;
+  onClose: () => void;
 }
 
 type Tab = 'note' | 'transcript';
 
-export function MeetingPanel({ meeting, events, onChanged }: Props) {
+const TIME_SOURCE_HINT: Record<string, string> = {
+  mvhd: '녹음 파일 내부 메타데이터에서 읽은 실제 녹음 시각',
+  user: '직접 입력한 시각',
+  recorder: '브라우저 녹음 시작 시각',
+  upload: '업로드 시각에서 역산한 추정치',
+};
+
+const TIME_SOURCE_LABEL: Record<string, string> = {
+  mvhd: '파일 메타데이터 기준',
+  user: '직접 입력',
+  recorder: '녹음 시각',
+  upload: '업로드 시각 추정',
+};
+
+export function MeetingPanel({ meeting, onChanged, onClose }: Props) {
   const [tab, setTab] = useState<Tab>('note');
   const [note, setNote] = useState<string>();
   const [transcript, setTranscript] = useState<string>();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
-  const [speakerDraft, setSpeakerDraft] = useState<Record<string, string>>({});
+  const [editing, setEditing] = useState(false);
 
+  const [speakerDraft, setSpeakerDraft] = useState<Record<string, string>>({});
+  const [titleDraft, setTitleDraft] = useState('');
+  const [startDraft, setStartDraft] = useState('');
+  const [attendeesDraft, setAttendeesDraft] = useState('');
+
+  // Reset every draft when a different meeting is selected.
   useEffect(() => {
     setNote(undefined);
     setTranscript(undefined);
     setError(undefined);
+    setEditing(false);
     setSpeakerDraft(meeting.speakerMap ?? {});
-  }, [meeting.meetingId, meeting.speakerMap]);
+    setTitleDraft(meeting.title ?? '');
+    setStartDraft(toLocalInputValue(meeting.startUtc));
+    setAttendeesDraft((meeting.attendees ?? []).join(', '));
+  }, [meeting.meetingId, meeting.speakerMap, meeting.title, meeting.startUtc, meeting.attendees]);
 
   useEffect(() => {
     if (meeting.status !== 'DONE') return;
@@ -44,7 +67,7 @@ export function MeetingPanel({ meeting, events, onChanged }: Props) {
           if (!cancelled) setTranscript(text);
         }
       } catch (err) {
-        // A 404 here just means the artifact isn't written yet.
+        // A 404 here just means the artifact is not written yet.
         if (!cancelled && !(err instanceof ApiError && err.status === 404)) {
           setError((err as Error).message);
         }
@@ -55,12 +78,6 @@ export function MeetingPanel({ meeting, events, onChanged }: Props) {
       cancelled = true;
     };
   }, [tab, meeting.meetingId, meeting.status, note, transcript]);
-
-  /** Attendees of the matched event, offered as speaker-name suggestions. */
-  const attendeeSuggestions = useMemo(() => {
-    const event = events.find((e) => e.eventId === meeting.calendarEventId);
-    return event?.attendees ?? [];
-  }, [events, meeting.calendarEventId]);
 
   async function run(fn: () => Promise<void>) {
     setBusy(true);
@@ -75,36 +92,48 @@ export function MeetingPanel({ meeting, events, onChanged }: Props) {
     }
   }
 
+  function saveSchedule() {
+    const startUtc = fromLocalInputValue(startDraft);
+    if (!startUtc) {
+      setError('시작 일시 형식이 올바르지 않습니다.');
+      return;
+    }
+    void run(async () => {
+      await api.update(meeting.meetingId, {
+        title: titleDraft.trim(),
+        startUtc,
+        attendees: attendeesDraft
+          .split(',')
+          .map((a) => a.trim())
+          .filter(Boolean),
+      });
+      setEditing(false);
+    });
+  }
+
   return (
     <div className="panel">
       <header className="panel-head">
-        <div>
+        <div className="ph-row">
           <h2>{meeting.title ?? meeting.originalFilename ?? '녹음'}</h2>
-          <div className="meta">
-            <StatusBadge status={meeting.status} />
-            {meeting.recStartUtc && <span>{kstDateTime(meeting.recStartUtc)}</span>}
-            {meeting.durationSec ? <span>{formatDuration(meeting.durationSec)}</span> : null}
-            {/* Provenance matters: an inferred time should not read like a known one. */}
-            {meeting.timeSource && (
-              <span
-                className="hint"
-                title={
-                  meeting.timeSource === 'mvhd'
-                    ? '녹음 파일 내부 메타데이터에서 읽은 실제 녹음 시각'
-                    : meeting.timeSource === 'user'
-                      ? '사용자가 직접 입력한 시각'
-                      : '업로드 시각에서 역산한 추정치'
-                }
-              >
-                {meeting.timeSource === 'mvhd'
-                  ? '파일 메타데이터 기준'
-                  : meeting.timeSource === 'user'
-                    ? '직접 입력'
-                    : '업로드 시각 추정'}
-              </span>
-            )}
-          </div>
+          <button className="ghost icon" onClick={onClose} aria-label="닫기">
+            ✕
+          </button>
         </div>
+        <div className="meta">
+          <StatusBadge status={meeting.status} />
+          <span>{kstDateTime(meeting.startUtc)}</span>
+          {meeting.durationSec ? <span>{formatDuration(meeting.durationSec)}</span> : null}
+          {/* Provenance matters: an inferred time should not read like a known one. */}
+          {meeting.timeSource && (
+            <span className="hint" title={TIME_SOURCE_HINT[meeting.timeSource]}>
+              {TIME_SOURCE_LABEL[meeting.timeSource]}
+            </span>
+          )}
+        </div>
+        {meeting.attendees?.length ? (
+          <div className="meta">참석자: {meeting.attendees.join(', ')}</div>
+        ) : null}
       </header>
 
       {meeting.status === 'FAILED' && meeting.failureReason && (
@@ -112,44 +141,38 @@ export function MeetingPanel({ meeting, events, onChanged }: Props) {
       )}
       {error && <div className="alert error">{error}</div>}
 
-      {meeting.matchStatus === 'AMBIGUOUS' && meeting.matchCandidates?.length ? (
-        <div className="alert warn">
-          <strong>매칭 후보가 여러 개입니다.</strong> 어느 일정인지 선택하세요.
-          <div className="candidates">
-            {meeting.matchCandidates.map((c) => (
-              <button
-                key={c.eventId}
-                disabled={busy}
-                onClick={() => run(() => api.attach(meeting.meetingId, c.eventId))}
-              >
-                {c.summary ?? c.eventId} <em>({Math.round(c.score)}점)</em>
-              </button>
-            ))}
+      {editing ? (
+        <div className="edit-form">
+          <label>
+            <span>회의명</span>
+            <input value={titleDraft} onChange={(e) => setTitleDraft(e.target.value)} />
+          </label>
+          <label>
+            <span>시작 일시</span>
+            <input
+              type="datetime-local"
+              value={startDraft}
+              onChange={(e) => setStartDraft(e.target.value)}
+            />
+          </label>
+          <label>
+            <span>참석자</span>
+            <input
+              value={attendeesDraft}
+              onChange={(e) => setAttendeesDraft(e.target.value)}
+              placeholder="쉼표로 구분"
+            />
+          </label>
+          <div className="cf-actions">
+            <button className="primary" disabled={busy} onClick={saveSchedule}>
+              저장
+            </button>
+            <button className="ghost" onClick={() => setEditing(false)}>
+              취소
+            </button>
           </div>
         </div>
       ) : null}
-
-      {!meeting.calendarEventId && (
-        <div className="alert warn">
-          <strong>연결된 일정이 없습니다.</strong>
-          <select
-            disabled={busy}
-            defaultValue=""
-            onChange={(e) => {
-              if (e.target.value) run(() => api.attach(meeting.meetingId, e.target.value));
-            }}
-          >
-            <option value="">일정 선택…</option>
-            {events
-              .filter((e) => !e.isAllDay)
-              .map((e) => (
-                <option key={e.eventId} value={e.eventId}>
-                  {e.startUtc ? kstDateTime(e.startUtc) : ''} — {e.summary ?? '(제목 없음)'}
-                </option>
-              ))}
-          </select>
-        </div>
-      )}
 
       {meeting.speakers?.length ? (
         <details className="speakers">
@@ -168,17 +191,18 @@ export function MeetingPanel({ meeting, events, onChanged }: Props) {
                 />
               </label>
             ))}
+            {/* Attendees double as suggestions, which is the point of collecting them. */}
             <datalist id="attendee-list">
-              {attendeeSuggestions.map((a) => (
+              {(meeting.attendees ?? []).map((a) => (
                 <option key={a} value={a} />
               ))}
             </datalist>
             <button
               disabled={busy}
               onClick={() =>
-                run(async () => {
+                void run(async () => {
                   await api.renameSpeakers(meeting.meetingId, speakerDraft);
-                  setTranscript(undefined); // force a refetch with the new labels
+                  setTranscript(undefined); // refetch with the new labels
                 })
               }
             >
@@ -195,12 +219,15 @@ export function MeetingPanel({ meeting, events, onChanged }: Props) {
         <button className={tab === 'transcript' ? 'on' : ''} onClick={() => setTab('transcript')}>
           전사문
         </button>
+        <button className="ghost" onClick={() => setEditing((v) => !v)}>
+          일정 편집
+        </button>
         {meeting.status === 'DONE' && (
           <button
             className="ghost"
             disabled={busy}
             onClick={() =>
-              run(async () => {
+              void run(async () => {
                 await api.regenerateNote(meeting.meetingId);
                 setNote(undefined);
               })
@@ -209,6 +236,19 @@ export function MeetingPanel({ meeting, events, onChanged }: Props) {
             노트 재생성
           </button>
         )}
+        <button
+          className="ghost danger"
+          disabled={busy}
+          onClick={() => {
+            if (!window.confirm('이 회의를 캘린더에서 삭제할까요?')) return;
+            void run(async () => {
+              await api.remove(meeting.meetingId);
+              onClose();
+            });
+          }}
+        >
+          삭제
+        </button>
       </div>
 
       <div className="content">

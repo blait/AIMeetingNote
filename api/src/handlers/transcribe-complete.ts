@@ -6,7 +6,7 @@
  * exists as a compensating control.
  */
 import { InvokeCommand, LambdaClient } from '@aws-sdk/client-lambda';
-import { getMeeting, listAllMeetings, updateMeeting } from '../lib/ddb';
+import { getMeeting, updateMeeting } from '../lib/ddb';
 import { renderDialogue, speakerLabels, toDialogue } from '../lib/diarize';
 import type { TranscribeOutput } from '../lib/diarize';
 import { getJson, putJson, putText } from '../lib/s3io';
@@ -108,6 +108,3 @@ export const handler = async (event: JobStateChangeEvent): Promise<void> => {
     throw err;
   }
 };
-
-/** Exported for the reaper, which reconciles jobs whose event never arrived. */
-export { listAllMeetings };

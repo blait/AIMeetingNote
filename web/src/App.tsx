@@ -1,41 +1,45 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useAuth } from 'react-oidc-context';
 import { api, setTokenProvider } from './api';
-import type { CalendarEvent, CalendarResponse, MeetingSummary } from './api';
+import type { MeetingSummary } from './api';
 import type { AppConfig } from './config';
-import { kstCurrentMonth, monthRangeUtc } from './time';
+import { kstToday, monthDays, rangeFor, rangeLabel, shift, weekDays } from './time';
+import type { ViewMode } from './time';
 import { MonthGrid } from './components/MonthGrid';
+import { TimeGrid } from './components/TimeGrid';
 import { MeetingPanel } from './components/MeetingPanel';
-import { UploadBox } from './components/UploadBox';
+import { CaptureBar } from './components/CaptureBar';
 import { isTerminal } from './components/StatusBadge';
 
-const MONTH_NAMES = [
-  '1월', '2월', '3월', '4월', '5월', '6월',
-  '7월', '8월', '9월', '10월', '11월', '12월',
-];
+const VIEW_LABELS: Record<ViewMode, string> = { day: '일', week: '주', month: '월' };
 
 export function App({ config }: { config: AppConfig }) {
   const auth = useAuth();
-  const [{ year, month }, setMonth] = useState(kstCurrentMonth);
-  const [data, setData] = useState<CalendarResponse>();
-  const [selected, setSelected] = useState<{ eventId?: string; meetingId?: string }>({});
+  const [mode, setMode] = useState<ViewMode>('week');
+  const [anchorDay, setAnchorDay] = useState(kstToday);
+  const [meetings, setMeetings] = useState<MeetingSummary[]>([]);
+  const [selectedId, setSelectedId] = useState<string>();
   const [error, setError] = useState<string>();
-  const [google, setGoogle] = useState<{ status: string; email?: string }>();
+  const [loading, setLoading] = useState(false);
 
   // The API client reads the token through this, so it always gets a fresh one.
   useEffect(() => {
     setTokenProvider(() => auth.user?.id_token);
   }, [auth.user]);
 
-  const range = useMemo(() => monthRangeUtc(year, month), [year, month]);
+  const range = useMemo(() => rangeFor(mode, anchorDay), [mode, anchorDay]);
 
   const refresh = useCallback(async () => {
     if (!auth.isAuthenticated) return;
+    setLoading(true);
     try {
-      setData(await api.calendar(range.fromUtc, range.toUtc));
+      const { meetings: list } = await api.meetings(range.fromUtc, range.toUtc);
+      setMeetings(list);
       setError(undefined);
     } catch (err) {
       setError((err as Error).message);
+    } finally {
+      setLoading(false);
     }
   }, [auth.isAuthenticated, range.fromUtc, range.toUtc]);
 
@@ -43,17 +47,8 @@ export function App({ config }: { config: AppConfig }) {
     void refresh();
   }, [refresh]);
 
-  useEffect(() => {
-    if (!auth.isAuthenticated) return;
-    void api.googleStatus().then(setGoogle).catch(() => undefined);
-  }, [auth.isAuthenticated]);
-
   // Poll only while something is still processing, then stop.
-  const hasActiveWork = useMemo(() => {
-    if (!data) return false;
-    const all = [...data.unmatched, ...data.events.flatMap((e) => e.meetings)];
-    return all.some((m) => !isTerminal(m.status));
-  }, [data]);
+  const hasActiveWork = useMemo(() => meetings.some((m) => !isTerminal(m.status)), [meetings]);
 
   useEffect(() => {
     if (!hasActiveWork) return;
@@ -61,46 +56,17 @@ export function App({ config }: { config: AppConfig }) {
     return () => clearInterval(timer);
   }, [hasActiveWork, refresh]);
 
-  // Surface the outcome of the Google OAuth redirect.
-  useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const state = params.get('google');
-    if (!state) return;
-    if (state === 'error') setError(`Google 연결 실패: ${params.get('reason') ?? 'unknown'}`);
-    if (state === 'connected') void api.googleStatus().then(setGoogle).catch(() => undefined);
-    window.history.replaceState({}, document.title, window.location.pathname);
-  }, []);
-
-  const allMeetings = useMemo(
-    () => (data ? [...data.unmatched, ...data.events.flatMap((e) => e.meetings)] : []),
-    [data],
+  const selected = useMemo(
+    () => meetings.find((m) => m.meetingId === selectedId),
+    [meetings, selectedId],
   );
 
-  const selectedMeeting: MeetingSummary | undefined = useMemo(() => {
-    if (selected.meetingId) {
-      return allMeetings.find((m) => m.meetingId === selected.meetingId);
-    }
-    if (selected.eventId) {
-      const event = data?.events.find((e) => e.eventId === selected.eventId);
-      return event?.meetings[0];
-    }
-    return undefined;
-  }, [selected, allMeetings, data]);
-
-  const selectedEvent: CalendarEvent | undefined = useMemo(
-    () => data?.events.find((e) => e.eventId === selected.eventId),
-    [data, selected.eventId],
-  );
-
-  function shiftMonth(delta: number) {
-    setMonth(({ year: y, month: m }) => {
-      const next = m + delta;
-      if (next < 1) return { year: y - 1, month: 12 };
-      if (next > 12) return { year: y + 1, month: 1 };
-      return { year: y, month: next };
-    });
-    setSelected({});
-  }
+  const days = useMemo(() => {
+    if (mode === 'week') return weekDays(anchorDay);
+    if (mode === 'day') return weekDays(anchorDay).filter((d) => d.key === anchorDay);
+    const [y, m] = anchorDay.split('-').map(Number);
+    return monthDays(y!, m!);
+  }, [mode, anchorDay]);
 
   if (auth.isLoading) return <div className="center">로그인 확인 중…</div>;
 
@@ -117,7 +83,7 @@ export function App({ config }: { config: AppConfig }) {
     return (
       <div className="center">
         <h1>미팅 노트</h1>
-        <p className="muted">녹음을 전사해 미팅노트로 정리하고 캘린더에 연결합니다.</p>
+        <p className="muted">회의를 녹음하거나 녹음 파일을 올리면 전사와 미팅노트를 만들어 캘린더에 담습니다.</p>
         <button className="primary" onClick={() => void auth.signinRedirect()}>
           로그인
         </button>
@@ -129,46 +95,27 @@ export function App({ config }: { config: AppConfig }) {
     <div className="app">
       <header className="topbar">
         <div className="nav">
-          <button onClick={() => shiftMonth(-1)} aria-label="이전 달">
+          <button onClick={() => setAnchorDay(shift(mode, anchorDay, -1))} aria-label="이전">
             ‹
           </button>
-          <h1>
-            {year}년 {MONTH_NAMES[month - 1]}
-          </h1>
-          <button onClick={() => shiftMonth(1)} aria-label="다음 달">
+          <h1>{rangeLabel(mode, anchorDay)}</h1>
+          <button onClick={() => setAnchorDay(shift(mode, anchorDay, 1))} aria-label="다음">
             ›
           </button>
-          <button className="ghost" onClick={() => setMonth(kstCurrentMonth())}>
+          <button className="ghost" onClick={() => setAnchorDay(kstToday())}>
             오늘
           </button>
+          {loading && <span className="muted">불러오는 중…</span>}
         </div>
 
         <div className="actions">
-          {google?.status === 'CONNECTED' ? (
-            <>
-              <span className="muted" title={google.email}>
-                📅 {google.email ?? '연결됨'}
-              </span>
-              <button
-                className="ghost"
-                onClick={() => void api.syncCalendar().then(() => setTimeout(refresh, 3000))}
-              >
-                동기화
+          <div className="viewswitch">
+            {(['day', 'week', 'month'] as ViewMode[]).map((m) => (
+              <button key={m} className={mode === m ? 'on' : ''} onClick={() => setMode(m)}>
+                {VIEW_LABELS[m]}
               </button>
-            </>
-          ) : (
-            <button
-              onClick={() =>
-                void api.googleAuthUrl().then(({ url }) => {
-                  window.location.href = url;
-                })
-              }
-            >
-              {google?.status === 'NEEDS_RECONNECT'
-                ? 'Google 재연결 필요'
-                : 'Google 캘린더 연결'}
-            </button>
-          )}
+            ))}
+          </div>
           <button
             className="ghost"
             onClick={() => {
@@ -187,74 +134,47 @@ export function App({ config }: { config: AppConfig }) {
       </header>
 
       {error && <div className="alert error">{error}</div>}
-      {google && google.status !== 'CONNECTED' && (
-        <div className="alert warn">
-          Google 캘린더가 연결되지 않아 일정이 비어 있습니다. 녹음 업로드와 전사는 그대로 동작하며,
-          연결하면 기존 녹음도 자동으로 일정에 매칭됩니다.
-        </div>
-      )}
 
-      <UploadBox onUploaded={refresh} />
+      <CaptureBar anchorDay={anchorDay} onCreated={refresh} />
 
       <main className="main">
-        <MonthGrid
-          year={year}
-          month={month}
-          events={data?.events ?? []}
-          unmatched={data?.unmatched ?? []}
-          selectedEventId={selected.eventId}
-          onSelectEvent={(e) => setSelected({ eventId: e.eventId })}
-          onSelectMeeting={(m) => setSelected({ meetingId: m.meetingId })}
-        />
+        {mode === 'month' ? (
+          <MonthGrid
+            days={days}
+            meetings={meetings}
+            selectedId={selectedId}
+            onSelect={(m) => setSelectedId(m.meetingId)}
+            onOpenDay={(dayKey) => {
+              setAnchorDay(dayKey);
+              setMode('day');
+            }}
+          />
+        ) : (
+          <TimeGrid
+            days={days}
+            meetings={meetings}
+            selectedId={selectedId}
+            onSelect={(m) => setSelectedId(m.meetingId)}
+          />
+        )}
 
         <aside className="side">
-          {selectedMeeting ? (
+          {selected ? (
             <MeetingPanel
-              meeting={selectedMeeting}
-              events={data?.events ?? []}
+              meeting={selected}
               onChanged={refresh}
+              onClose={() => setSelectedId(undefined)}
             />
-          ) : selectedEvent ? (
-            <div className="panel">
-              <h2>{selectedEvent.summary ?? '(제목 없음)'}</h2>
-              <p className="muted">이 일정에 연결된 녹음이 없습니다.</p>
-              {selectedEvent.attendees?.length ? (
-                <p className="muted">참석자: {selectedEvent.attendees.join(', ')}</p>
-              ) : null}
-              {data?.unmatched.length ? (
-                <>
-                  <p>연결되지 않은 녹음을 여기에 붙일 수 있습니다:</p>
-                  {data.unmatched.map((m) => (
-                    <button
-                      key={m.meetingId}
-                      className="ghost"
-                      onClick={() =>
-                        void api.attach(m.meetingId, selectedEvent.eventId).then(refresh)
-                      }
-                    >
-                      {m.originalFilename ?? m.meetingId}
-                    </button>
-                  ))}
-                </>
-              ) : null}
-            </div>
           ) : (
             <div className="panel">
-              <p className="muted">일정이나 녹음을 선택하세요.</p>
-              {data?.unmatched.length ? (
-                <>
-                  <h3>연결되지 않은 녹음 {data.unmatched.length}건</h3>
-                  {data.unmatched.map((m) => (
-                    <button
-                      key={m.meetingId}
-                      className="ghost block"
-                      onClick={() => setSelected({ meetingId: m.meetingId })}
-                    >
-                      {m.originalFilename ?? m.meetingId}
-                    </button>
-                  ))}
-                </>
-              ) : null}
+              <p className="muted">
+                일정을 클릭하면 전사문과 미팅노트를 볼 수 있습니다.
+              </p>
+              {meetings.length === 0 && (
+                <p className="muted">
+                  이 기간에는 회의가 없습니다. 위에서 녹음을 시작하거나 파일을 올려 보세요.
+                </p>
+              )}
             </div>
           )}
         </aside>

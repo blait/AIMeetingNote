@@ -1,9 +1,5 @@
-/** Generates the meeting note from the dialogue via Bedrock. */
-import {
-  allCalendarEvents,
-  getMeeting,
-  updateMeeting,
-} from '../lib/ddb';
+/** Generates the meeting note, and the calendar title, from the dialogue. */
+import { getMeeting, updateMeeting } from '../lib/ddb';
 import { renderDialogue } from '../lib/diarize';
 import type { DialogueTurn } from '../lib/diarize';
 import {
@@ -13,7 +9,12 @@ import {
   converseDetailed,
   estimateTokens,
 } from '../lib/bedrock';
-import { buildChunkPrompt, buildNotePrompt, buildReducePrompt } from '../lib/prompt';
+import {
+  buildChunkPrompt,
+  buildNotePrompt,
+  buildReducePrompt,
+  splitTitle,
+} from '../lib/prompt';
 import { getJson, putText } from '../lib/s3io';
 
 interface SummarizeEvent {
@@ -39,62 +40,45 @@ export const handler = async (event: SummarizeEvent): Promise<void> => {
     const { turns } = await getJson<{ turns: DialogueTurn[] }>(meeting.dialogueKey);
     const dialogue = renderDialogue(turns, meeting.speakerMap ?? {});
 
-    // Attendees from the matched calendar event let the model put real names to
-    // the speaker labels.
-    let attendees: string[] | undefined;
-    if (meeting.calendarEventId) {
-      const events = await allCalendarEvents(meeting.owner);
-      attendees = events.find((e) => e.eventId === meeting.calendarEventId)?.attendees;
-    }
-
     const ctx = {
-      title: meeting.title,
-      attendees,
-      startUtc: meeting.recStartUtc,
+      // A user-supplied name is authoritative; otherwise the model titles it.
+      title: meeting.titleOverride,
+      attendees: meeting.attendees,
+      startUtc: meeting.startUtc,
       durationSec: meeting.durationSec,
       speakers: meeting.speakers,
     };
 
-    let note: string;
+    let raw: string;
     if (estimateTokens(dialogue) > CHUNK_THRESHOLD_TOKENS) {
-      // Only reachable for multi-hour concatenations; a single Transcribe job
-      // caps at 4 hours and fits one pass.
-      const chunks = chunkDialogue(dialogue);
-      console.log(`Dialogue is long; summarizing in ${chunks.length} windows`);
-      const partials: string[] = [];
-      for (const [i, chunk] of chunks.entries()) {
-        partials.push(await converse(buildChunkPrompt(chunk, i, chunks.length), 4096));
-      }
-      note = await converse(buildReducePrompt(partials, ctx));
+      raw = await mapReduce(dialogue, ctx, 120_000);
     } else {
       const result = await converseDetailed(buildNotePrompt(dialogue, ctx));
       if (result.truncated) {
-        // The note outgrew even the generous ceiling. Rather than hand back a
-        // note that stops mid-sentence, fall back to per-window summaries and
-        // reduce, which keeps each individual response comfortably short.
+        // The note outgrew even the generous ceiling. Falling back keeps each
+        // individual response short; returning the truncated text would hand
+        // back a note that stops mid-sentence with no visible sign of it.
         console.warn('Single-pass note hit the token limit; falling back to map-reduce');
-        const chunks = chunkDialogue(dialogue, 40_000);
-        const partials: string[] = [];
-        for (const [i, chunk] of chunks.entries()) {
-          partials.push(await converse(buildChunkPrompt(chunk, i, chunks.length), 4096));
-        }
-        note = await converse(buildReducePrompt(partials, ctx));
+        raw = await mapReduce(dialogue, ctx, 40_000);
       } else {
-        note = result.text;
+        raw = result.text;
       }
     }
 
+    const { title, body } = splitTitle(raw);
     const noteKey = `notes/${meetingId}/note.md`;
-    await putText(noteKey, note, 'text/markdown; charset=utf-8');
+    await putText(noteKey, body, 'text/markdown; charset=utf-8');
 
     await updateMeeting(meetingId, {
       status: 'DONE',
       noteKey,
-      notePreview: note.slice(0, 500),
+      notePreview: body.slice(0, 500),
+      // The generated title labels the calendar block, unless the user named it.
+      title: meeting.titleOverride ?? title ?? meeting.originalFilename,
       failureReason: undefined,
     });
 
-    console.log(`Note written for ${meetingId} (${note.length} chars)`);
+    console.log(`Note written for ${meetingId}: title="${title ?? '(none)'}" ${body.length} chars`);
   } catch (err) {
     const reason = `Summarization failed: ${(err as Error).message}`;
     console.error(reason);
@@ -102,3 +86,18 @@ export const handler = async (event: SummarizeEvent): Promise<void> => {
     throw err;
   }
 };
+
+/** Summarizes in windows, then merges — for transcripts too long for one pass. */
+async function mapReduce(
+  dialogue: string,
+  ctx: Parameters<typeof buildNotePrompt>[1],
+  windowChars: number,
+): Promise<string> {
+  const chunks = chunkDialogue(dialogue, windowChars);
+  console.log(`Summarizing in ${chunks.length} windows`);
+  const partials: string[] = [];
+  for (const [i, chunk] of chunks.entries()) {
+    partials.push(await converse(buildChunkPrompt(chunk, i, chunks.length), 4096));
+  }
+  return converse(buildReducePrompt(partials, ctx));
+}

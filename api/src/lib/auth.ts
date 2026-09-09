@@ -9,7 +9,7 @@
  * URL then rejects with 403 — so a custom header is the only workable route.
  */
 import { CognitoJwtVerifier } from 'aws-jwt-verify';
-import { runtimeConfig } from './runtime-config';
+import { userPoolClientId } from './runtime-config';
 
 type Verifier = ReturnType<typeof CognitoJwtVerifier.create>;
 
@@ -21,14 +21,12 @@ type Verifier = ReturnType<typeof CognitoJwtVerifier.create>;
 let verifierPromise: Promise<Verifier> | undefined;
 
 function getVerifier(): Promise<Verifier> {
-  verifierPromise ??= (async () => {
-    const { userPoolClientId } = await runtimeConfig();
-    return CognitoJwtVerifier.create({
+  verifierPromise ??= (async () =>
+    CognitoJwtVerifier.create({
       userPoolId: process.env.USER_POOL_ID!,
       tokenUse: 'id',
-      clientId: userPoolClientId,
-    });
-  })();
+      clientId: await userPoolClientId(),
+    }))();
   return verifierPromise;
 }
 

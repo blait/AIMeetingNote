@@ -11,39 +11,31 @@
  *      the exact bytes sent. Lambda function URLs reject unsigned payloads.
  */
 
+export type MeetingStatus =
+  | 'PENDING_UPLOAD'
+  | 'UPLOADED'
+  | 'TRANSCRIBING'
+  | 'SUMMARIZING'
+  | 'DONE'
+  | 'FAILED';
+
 export interface MeetingSummary {
   meetingId: string;
-  status: 'PENDING_UPLOAD' | 'UPLOADED' | 'TRANSCRIBING' | 'SUMMARIZING' | 'DONE' | 'FAILED';
-  matchStatus?: 'MATCHED' | 'AMBIGUOUS' | 'UNMATCHED';
-  matchCandidates?: Array<{ eventId: string; summary?: string; score: number }>;
-  calendarEventId?: string;
+  status: MeetingStatus;
+  /** Generated from the note once transcription finishes. */
   title?: string;
+  titleOverride?: string;
   originalFilename?: string;
-  recStartUtc?: string;
-  recEndUtc?: string;
+  startUtc: string;
+  endUtc?: string;
   durationSec?: number;
-  timeSource?: string;
+  timeSource?: 'user' | 'recorder' | 'mvhd' | 'upload';
+  attendees?: string[];
+  notes?: string;
   speakers?: string[];
   speakerMap?: Record<string, string>;
   notePreview?: string;
   failureReason?: string;
-}
-
-export interface CalendarEvent {
-  eventId: string;
-  summary?: string;
-  startUtc?: string;
-  endUtc?: string;
-  isAllDay?: boolean;
-  attendees?: string[];
-  location?: string;
-  htmlLink?: string;
-  meetings: MeetingSummary[];
-}
-
-export interface CalendarResponse {
-  events: CalendarEvent[];
-  unmatched: MeetingSummary[];
 }
 
 export type TokenProvider = () => string | undefined;
@@ -78,15 +70,21 @@ async function request(
   if (token) headers['X-Id-Token'] = token;
 
   let body: string | undefined;
-  if (init.body !== undefined) {
+  // Bodyless mutations still need the hash of the empty string.
+  if (init.body !== undefined || method === 'POST' || method === 'PUT' || method === 'PATCH') {
+    body = init.body === undefined ? '' : JSON.stringify(init.body);
+    if (body) headers['Content-Type'] = 'application/json';
     // Serialize exactly once, then hash those same bytes. Re-stringifying would
     // risk a different byte sequence and an InvalidSignatureException.
-    body = JSON.stringify(init.body);
-    headers['Content-Type'] = 'application/json';
     headers['x-amz-content-sha256'] = await sha256Hex(body);
   }
 
-  const res = await fetch(`/api${path}`, { method, headers, body });
+  const res = await fetch(`/api${path}`, {
+    method,
+    headers,
+    body: body === '' ? undefined : body,
+  });
+
   if (!res.ok) {
     const detail = await res.text().catch(() => '');
     let message = detail;
@@ -103,11 +101,6 @@ async function request(
 const asJson = async <T>(res: Response): Promise<T> => (await res.json()) as T;
 
 export const api = {
-  async calendar(fromUtc: string, toUtc: string): Promise<CalendarResponse> {
-    const q = new URLSearchParams({ from: fromUtc, to: toUtc });
-    return asJson(await request(`/calendar?${q}`));
-  },
-
   async meetings(fromUtc: string, toUtc: string): Promise<{ meetings: MeetingSummary[] }> {
     const q = new URLSearchParams({ from: fromUtc, to: toUtc });
     return asJson(await request(`/meetings?${q}`));
@@ -124,16 +117,31 @@ export const api = {
   async createUpload(args: {
     filename: string;
     contentType: string;
-    recordedAtHint?: string;
-  }): Promise<{ meetingId: string; url: string; contentType: string }> {
+    startUtc?: string;
+    durationSec?: number;
+    title?: string;
+    attendees?: string[];
+    timeSource?: 'user' | 'recorder';
+  }): Promise<{ meetingId: string; url: string; contentType: string; mediaFormat: string }> {
     return asJson(await request('/uploads', { method: 'POST', body: args }));
   },
 
-  async attach(meetingId: string, calendarEventId: string): Promise<void> {
-    await request(`/meetings/${encodeURIComponent(meetingId)}/attach`, {
-      method: 'POST',
-      body: { calendarEventId },
-    });
+  /** Edits the calendar entry: title, time, duration, attendees, notes. */
+  async update(
+    meetingId: string,
+    patch: {
+      title?: string;
+      startUtc?: string;
+      durationSec?: number;
+      attendees?: string[];
+      notes?: string;
+    },
+  ): Promise<void> {
+    await request(`/meetings/${encodeURIComponent(meetingId)}`, { method: 'PATCH', body: patch });
+  },
+
+  async remove(meetingId: string): Promise<void> {
+    await request(`/meetings/${encodeURIComponent(meetingId)}`, { method: 'DELETE' });
   },
 
   async renameSpeakers(meetingId: string, map: Record<string, string>): Promise<void> {
@@ -145,18 +153,6 @@ export const api = {
 
   async regenerateNote(meetingId: string): Promise<void> {
     await request(`/meetings/${encodeURIComponent(meetingId)}/regenerate-note`, { method: 'POST' });
-  },
-
-  async syncCalendar(): Promise<void> {
-    await request('/calendar/sync', { method: 'POST' });
-  },
-
-  async googleStatus(): Promise<{ status: string; email?: string }> {
-    return asJson(await request('/google/status'));
-  },
-
-  async googleAuthUrl(): Promise<{ url: string }> {
-    return asJson(await request('/google/oauth2/start'));
   },
 };
 

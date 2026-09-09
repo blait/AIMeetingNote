@@ -12,7 +12,6 @@ import {
   aws_logs as logs,
   aws_s3 as s3,
   aws_s3_deployment as s3deploy,
-  aws_secretsmanager as secretsmanager,
   aws_ssm as ssm,
   Duration,
   RemovalPolicy,
@@ -77,26 +76,12 @@ export class MeetingSttStack extends cdk.Stack {
       removalPolicy: RemovalPolicy.RETAIN,
     });
 
-    // Meetings by owner, ordered by recording time — the month view's query.
+    // Meetings by owner, ordered by start time. This is what every calendar
+    // view queries: a day, a week, or a month is one range read.
     table.addGlobalSecondaryIndex({
       indexName: 'gsi1',
       partitionKey: { name: 'gsi1pk', type: dynamodb.AttributeType.STRING },
       sortKey: { name: 'gsi1sk', type: dynamodb.AttributeType.STRING },
-    });
-    // Reverse lookup: calendar event -> its recordings.
-    table.addGlobalSecondaryIndex({
-      indexName: 'gsi2',
-      partitionKey: { name: 'gsi2pk', type: dynamodb.AttributeType.STRING },
-      sortKey: { name: 'gsi2sk', type: dynamodb.AttributeType.STRING },
-    });
-
-    // Created empty; the operator writes clientId/clientSecret after deploy and
-    // the app writes the refresh token. Nothing sensitive lives in the repo.
-    const googleSecret = new secretsmanager.Secret(this, 'GoogleOAuth', {
-      secretName: 'meeting-stt/google-oauth',
-      description:
-        'Google OAuth: clientId + clientSecret set manually; refreshToken written by the app',
-      removalPolicy: RemovalPolicy.RETAIN,
     });
 
     // ------------------------------------------------------------------- auth
@@ -129,7 +114,6 @@ export class MeetingSttStack extends cdk.Stack {
     const commonEnv = {
       TABLE_NAME: table.tableName,
       DATA_BUCKET: dataBucket.bucketName,
-      GOOGLE_SECRET_ID: googleSecret.secretName,
       BEDROCK_MODEL_ID,
     };
 
@@ -187,24 +171,18 @@ export class MeetingSttStack extends cdk.Stack {
       environment: commonEnv,
     });
 
-    // Not in a VPC: this needs egress to googleapis.com.
-    const calendarSyncFn = makeFn('CalendarSyncFn', 'calendar-sync', {
-      memorySize: 512,
-      timeout: Duration.minutes(5),
-      environment: commonEnv,
-    });
-
     const reaperFn = makeFn('ReaperFn', 'reaper', {
       memorySize: 512,
       timeout: Duration.minutes(5),
       environment: { ...commonEnv, SUMMARIZE_FUNCTION_NAME: summarizeFn.functionName },
     });
 
-    // The CloudFront domain and the user pool client id are only known after
-    // those resources exist, and both are downstream of this function (it is a
-    // CloudFront origin, and the client's callback URLs embed the domain).
-    // Passing them as environment variables would therefore create a cycle, so
-    // they travel through Parameter Store under a name fixed at synth time.
+    // The user pool client id cannot be an environment variable here. This
+    // function is a CloudFront origin, so CloudFront depends on it; the client's
+    // callback URLs embed the CloudFront domain, so the client depends on
+    // CloudFront. Passing the id in would close the loop and CloudFormation
+    // rejects the cycle. Parameter Store breaks it: the name is fixed at synth
+    // time, so no resource dependency is created.
     const configPrefix = `/meeting-stt/${this.stackName}`;
 
     const apiFn = makeFn('ApiFn', 'api-router', {
@@ -214,7 +192,6 @@ export class MeetingSttStack extends cdk.Stack {
       environment: {
         ...commonEnv,
         USER_POOL_ID: userPool.userPoolId,
-        CALENDAR_SYNC_FUNCTION_NAME: calendarSyncFn.functionName,
         SUMMARIZE_FUNCTION_NAME: summarizeFn.functionName,
         CONFIG_PARAM_PREFIX: configPrefix,
       },
@@ -297,10 +274,6 @@ export class MeetingSttStack extends cdk.Stack {
 
     // The API reads these at cold start. Only the parameter names are compiled
     // into the function, so no resource dependency is introduced.
-    new ssm.StringParameter(this, 'SiteOriginParam', {
-      parameterName: `${configPrefix}/site-origin`,
-      stringValue: siteOrigin,
-    });
     new ssm.StringParameter(this, 'UserPoolClientIdParam', {
       parameterName: `${configPrefix}/user-pool-client-id`,
       stringValue: userPoolClient.userPoolClientId,
@@ -311,7 +284,6 @@ export class MeetingSttStack extends cdk.Stack {
     table.grantReadWriteData(ingestFn);
     table.grantReadWriteData(transcribeCompleteFn);
     table.grantReadWriteData(summarizeFn);
-    table.grantReadWriteData(calendarSyncFn);
     table.grantReadWriteData(reaperFn);
 
     // The API presigns uploads, so it needs the PutObject permission it is
@@ -364,15 +336,10 @@ export class MeetingSttStack extends cdk.Stack {
       }),
     );
 
-    googleSecret.grantRead(calendarSyncFn);
-    googleSecret.grantRead(apiFn);
-    // The OAuth callback stores the refresh token it receives.
-    googleSecret.grantWrite(apiFn);
 
     summarizeFn.grantInvoke(transcribeCompleteFn);
     summarizeFn.grantInvoke(apiFn);
     summarizeFn.grantInvoke(reaperFn);
-    calendarSyncFn.grantInvoke(apiFn);
 
     // -------------------------------------------------------------- pipeline
     new events.Rule(this, 'UploadRule', {
@@ -396,12 +363,6 @@ export class MeetingSttStack extends cdk.Stack {
         detail: { TranscriptionJobStatus: ['COMPLETED', 'FAILED'] },
       },
       targets: [new targets.LambdaFunction(transcribeCompleteFn, { retryAttempts: 2 })],
-    });
-
-    new events.Rule(this, 'CalendarSchedule', {
-      description: 'Incremental Google Calendar sync',
-      schedule: events.Schedule.rate(Duration.minutes(15)),
-      targets: [new targets.LambdaFunction(calendarSyncFn)],
     });
 
     // Compensates for the best-effort delivery of Transcribe state-change events.
@@ -436,10 +397,6 @@ export class MeetingSttStack extends cdk.Stack {
 
     // --------------------------------------------------------------- outputs
     new cdk.CfnOutput(this, 'SiteUrl', { value: siteOrigin });
-    new cdk.CfnOutput(this, 'GoogleRedirectUri', {
-      value: `${siteOrigin}/api/google/oauth2/callback`,
-      description: 'Register this exact string in the Google Cloud console',
-    });
     new cdk.CfnOutput(this, 'UserPoolId', { value: userPool.userPoolId });
     new cdk.CfnOutput(this, 'UserPoolClientId', { value: userPoolClient.userPoolClientId });
     new cdk.CfnOutput(this, 'CognitoDomain', { value: userPoolDomain.baseUrl() });
@@ -450,7 +407,6 @@ export class MeetingSttStack extends cdk.Stack {
       value: apiUrl.url,
       description: 'Must return 403 when called directly — CloudFront-only',
     });
-    new cdk.CfnOutput(this, 'CalendarSyncFunctionName', { value: calendarSyncFn.functionName });
     new cdk.CfnOutput(this, 'ReaperFunctionName', { value: reaperFn.functionName });
   }
 }

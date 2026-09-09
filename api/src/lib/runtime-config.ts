@@ -1,46 +1,30 @@
 /**
- * Values that are only known once CloudFront and Cognito exist.
+ * The user pool client id, which is only known once Cognito exists.
  *
- * These cannot be plain Lambda environment variables. The API function is a
- * CloudFront origin, so CloudFront depends on it; passing the distribution
- * domain (or the user pool client, whose callback URLs contain that domain) as
- * an env var would make the function depend on CloudFront in turn, and
+ * It cannot be a plain Lambda environment variable. The API function is a
+ * CloudFront origin, so CloudFront depends on it; the user pool client's
+ * callback URLs embed the CloudFront domain, so the client depends on
+ * CloudFront. Passing the client id in as an env var would close that loop and
  * CloudFormation rejects the cycle.
  *
- * Reading them from Parameter Store at cold start breaks the edge: the
- * parameter *names* are static strings, so no dependency is created.
+ * Reading it from Parameter Store at cold start breaks the edge: the parameter
+ * *name* is a static string, so no dependency is created.
  */
-import { GetParametersCommand, SSMClient } from '@aws-sdk/client-ssm';
+import { GetParameterCommand, SSMClient } from '@aws-sdk/client-ssm';
 
 const ssm = new SSMClient({});
 const PREFIX = process.env.CONFIG_PARAM_PREFIX!;
 
-export interface RuntimeConfig {
-  siteOrigin: string;
-  userPoolClientId: string;
-}
+let cached: string | undefined;
 
-let cached: RuntimeConfig | undefined;
-
-export async function runtimeConfig(): Promise<RuntimeConfig> {
+export async function userPoolClientId(): Promise<string> {
   if (cached) return cached;
 
-  const originName = `${PREFIX}/site-origin`;
-  const clientName = `${PREFIX}/user-pool-client-id`;
-  const res = await ssm.send(new GetParametersCommand({ Names: [originName, clientName] }));
+  const name = `${PREFIX}/user-pool-client-id`;
+  const res = await ssm.send(new GetParameterCommand({ Name: name }));
+  const value = res.Parameter?.Value;
+  if (!value) throw new Error(`Missing SSM parameter ${name}`);
 
-  const byName = new Map<string, string>();
-  for (const p of res.Parameters ?? []) {
-    if (p.Name && p.Value) byName.set(p.Name, p.Value);
-  }
-
-  const siteOrigin = byName.get(originName);
-  const userPoolClientId = byName.get(clientName);
-  if (!siteOrigin || !userPoolClientId) {
-    throw new Error(`Missing runtime config parameters under ${PREFIX}`);
-  }
-
-  const config: RuntimeConfig = { siteOrigin, userPoolClientId };
-  cached = config;
-  return config;
+  cached = value;
+  return value;
 }
