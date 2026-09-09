@@ -1,0 +1,27 @@
+{
+  "name": "meeting-stt",
+  "version": "0.1.0",
+  "private": true,
+  "workspaces": [
+    "infra",
+    "api",
+    "web"
+  ],
+  "scripts": {
+    "build:web": "npm run build --workspace web",
+    "predeploy": "npm run build:web",
+    "deploy": "cdk deploy --require-approval never",
+    "synth": "cdk synth",
+    "destroy": "cdk destroy",
+    "typecheck": "tsc -b infra api && npm run typecheck --workspace web"
+  },
+  "devDependencies": {
+    "aws-cdk": "2.1140.0",
+    "aws-cdk-lib": "2.268.0",
+    "constructs": "^10.0.0",
+    "esbuild": "^0.25.0",
+    "ts-node": "^10.9.2",
+    "typescript": "~5.6.3",
+    "@types/node": "^22.10.0"
+  }
+}

@@ -1,0 +1,20 @@
+node_modules/
+dist/
+cdk.out/
+*.tsbuildinfo
+.DS_Store
+
+# Local recordings — large binaries, and meeting audio is not for the repo
+*.m4a
+*.mp3
+*.mp4
+*.wav
+
+# Never commit resolved config or credentials
+.env
+.env.*
+web/public/config.json
+
+# Generated notes and transcripts contain meeting content
+output/
+.venv/
