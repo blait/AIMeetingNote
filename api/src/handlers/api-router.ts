@@ -30,6 +30,7 @@ import { resolveMediaFormat } from '../lib/media';
 import {
   addToAdmins,
   addToTeam,
+  changeOwnPassword,
   deleteUser,
   inviteUser,
   listTeamGroups,
@@ -116,6 +117,7 @@ export const handler = async (event: FunctionUrlEvent): Promise<Reply> => {
     const caller = await authenticate(event.headers);
 
     if (method === 'GET' && path === '/session') return sessionRoute(caller);
+    if (method === 'POST' && path === '/password') return await changePasswordRoute(caller, event);
     if (method === 'GET' && path === '/meetings') return await listRoute(caller, query);
     if (method === 'POST' && path === '/uploads') return await createUpload(caller, event);
 
@@ -213,6 +215,26 @@ async function requireOwnedMeeting(caller: Caller, meetingId: string): Promise<M
   const teamId = meeting.teamId ?? `personal-${meeting.owner}`;
   if (!caller.teams.includes(teamId)) throw new NotFound('Meeting not found');
   return meeting;
+}
+
+/**
+ * Changes the caller's own password.
+ *
+ * Not an admin route: any signed-in user may change their own password, and the
+ * username comes from the verified token rather than the request body, so this
+ * cannot be aimed at somebody else's account.
+ */
+async function changePasswordRoute(caller: Caller, event: FunctionUrlEvent): Promise<Reply> {
+  const body = parseBody<{ currentPassword?: string; newPassword?: string }>(event);
+  if (!caller.email) throw new BadRequest('계정에 이메일이 없습니다');
+
+  await changeOwnPassword({
+    username: caller.email,
+    currentPassword: body.currentPassword ?? '',
+    newPassword: body.newPassword ?? '',
+  });
+
+  return json(200, { message: '비밀번호가 변경되었습니다' });
 }
 
 /** What the SPA needs to render itself: identity, teams, and admin status. */

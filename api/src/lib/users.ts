@@ -9,13 +9,17 @@ import {
   AdminAddUserToGroupCommand,
   AdminCreateUserCommand,
   AdminDeleteUserCommand,
+  AdminInitiateAuthCommand,
   AdminListGroupsForUserCommand,
   AdminRemoveUserFromGroupCommand,
+  AdminSetUserPasswordCommand,
   CognitoIdentityProviderClient,
   CreateGroupCommand,
   GroupExistsException,
+  InvalidPasswordException,
   ListGroupsCommand,
   ListUsersCommand,
+  NotAuthorizedException,
   UsernameExistsException,
 } from '@aws-sdk/client-cognito-identity-provider';
 import { ADMIN_GROUP, TEAM_GROUP_PREFIX } from './auth';
@@ -233,4 +237,70 @@ export async function deleteUser(username: string): Promise<void> {
   await cognito.send(
     new AdminDeleteUserCommand({ UserPoolId: USER_POOL_ID, Username: username }),
   );
+}
+
+/**
+ * Changes a signed-in user's own password.
+ *
+ * Cognito's self-service ChangePassword requires the
+ * `aws.cognito.signin.user.admin` scope on the access token, which this app
+ * deliberately does not request — that scope also permits self-deletion and
+ * attribute edits, widening what a leaked token could do. So the change runs
+ * server-side instead, and the current password is verified first rather than
+ * taken on trust: without that check, a stolen ID token would be enough to lock
+ * the real owner out.
+ */
+export async function changeOwnPassword(args: {
+  username: string;
+  currentPassword: string;
+  newPassword: string;
+}): Promise<void> {
+  if (!args.currentPassword || !args.newPassword) {
+    throw new UserError('현재 비밀번호와 새 비밀번호를 모두 입력해 주세요');
+  }
+  if (args.currentPassword === args.newPassword) {
+    throw new UserError('새 비밀번호가 현재 비밀번호와 같습니다');
+  }
+
+  // Proof of knowledge: the caller must know the existing password.
+  try {
+    const auth = await cognito.send(
+      new AdminInitiateAuthCommand({
+        UserPoolId: USER_POOL_ID,
+        ClientId: process.env.USER_POOL_CLIENT_ID_FOR_AUTH!,
+        AuthFlow: 'ADMIN_USER_PASSWORD_AUTH',
+        AuthParameters: { USERNAME: args.username, PASSWORD: args.currentPassword },
+      }),
+    );
+
+    // A user still on a temporary password lands here; setting it permanently
+    // below resolves the challenge, so this is not an error.
+    if (auth.ChallengeName && auth.ChallengeName !== 'NEW_PASSWORD_REQUIRED') {
+      throw new UserError(`추가 인증이 필요합니다 (${auth.ChallengeName})`);
+    }
+  } catch (err) {
+    if (err instanceof NotAuthorizedException) {
+      throw new UserError('현재 비밀번호가 올바르지 않습니다');
+    }
+    throw err;
+  }
+
+  try {
+    await cognito.send(
+      new AdminSetUserPasswordCommand({
+        UserPoolId: USER_POOL_ID,
+        Username: args.username,
+        Password: args.newPassword,
+        // Permanent, or the user would be forced to change it again next login.
+        Permanent: true,
+      }),
+    );
+  } catch (err) {
+    if (err instanceof InvalidPasswordException) {
+      throw new UserError(
+        '비밀번호는 12자 이상이며 대문자·소문자·숫자·기호를 모두 포함해야 합니다',
+      );
+    }
+    throw err;
+  }
 }

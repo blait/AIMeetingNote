@@ -12,6 +12,7 @@ import { MeetingPanel } from './components/MeetingPanel';
 import { CaptureBar } from './components/CaptureBar';
 import { PendingRecordings } from './components/PendingRecordings';
 import { AdminPanel } from './components/AdminPanel';
+import { PasswordDialog } from './components/PasswordDialog';
 import { isTerminal } from './components/StatusBadge';
 
 const VIEW_LABELS: Record<ViewMode, string> = { day: '일', week: '주', month: '월' };
@@ -32,6 +33,7 @@ export function App({ config }: { config: AppConfig }) {
   const [activeSessionId, setActiveSessionId] = useState<string>();
   const [showAdmin, setShowAdmin] = useState(false);
   const [showMenu, setShowMenu] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
 
   // The calendar is a date picker, opened when wanted, not the default surface:
   // the common task is reading the note of a meeting that just finished.
@@ -197,6 +199,14 @@ export function App({ config }: { config: AppConfig }) {
                         : `${session?.teams.join(', ')} 팀과 공유`}
                     </span>
                   </div>
+                  <button
+                    onClick={() => {
+                      setShowPassword(true);
+                      setShowMenu(false);
+                    }}
+                  >
+                    비밀번호 변경
+                  </button>
                   {session?.isAdmin && (
                     <button
                       onClick={() => {
@@ -226,6 +236,8 @@ export function App({ config }: { config: AppConfig }) {
           </div>
         </div>
       </header>
+
+      {showPassword && <PasswordDialog onClose={() => setShowPassword(false)} />}
 
       {error && (
         <div className="alert error">

@@ -60,6 +60,26 @@ aws cognito-idp admin-add-user-to-group --user-pool-id $POOL \
   --username you@example.com --group-name team-myteam
 ```
 
+### 비밀번호 변경
+
+로그인 후 `⋯` 메뉴 → **비밀번호 변경**. 현재 비밀번호를 확인한 뒤 바꾼다.
+
+Cognito의 셀프서비스 `ChangePassword`는 액세스 토큰에 `aws.cognito.signin.user.admin`
+스코프를 요구한다. 그 스코프는 계정 삭제·속성 수정까지 허용하므로, 토큰이 유출됐을 때
+가능한 일이 넓어진다. 그래서 이 앱은 그 스코프를 요청하지 않고 **서버에서 변경**한다.
+
+대신 현재 비밀번호를 반드시 검증한다. 이 검증이 없으면 ID 토큰만 훔쳐도 계정 주인을
+잠가버릴 수 있다. 검증용으로 앱 클라이언트가 하나 더 있는데(`PasswordCheck`),
+OAuth를 완전히 끈 서버 전용이라 호스티드 UI 로그인에는 쓸 수 없다. 브라우저가 쓰는
+클라이언트에는 password auth가 없다.
+
+비밀번호를 잊었을 때의 복구(이메일 재설정)는 아직 없다. 관리자가 CLI로 재설정한다:
+
+```bash
+aws cognito-idp admin-set-user-password --user-pool-id <UserPoolId> \
+  --username you@example.com --password '<새 비밀번호>' --permanent
+```
+
 ### 팀과 권한
 
 팀은 Cognito 그룹이다(`team-<이름>`). 그룹 정보가 ID 토큰의 `cognito:groups` 클레임에

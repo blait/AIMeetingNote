@@ -78,9 +78,25 @@ for domain in of_type('AWS::Cognito::UserPoolDomain').values():
     check('Cognito uses classic hosted UI (v1)',
           domain['Properties'].get('ManagedLoginVersion') == 1)
 
-for client in of_type('AWS::Cognito::UserPoolClient').values():
-    check('SPA client has no secret (PKCE)', client['Properties'].get('GenerateSecret') in (False, None))
-    check('authorization code grant only', client['Properties'].get('AllowedOAuthFlows') == ['code'])
+for key, client in of_type('AWS::Cognito::UserPoolClient').items():
+    props = client['Properties']
+    check(f'{key}: no client secret (PKCE)', props.get('GenerateSecret') in (False, None))
+
+    flows = props.get('ExplicitAuthFlows') or []
+    oauth = props.get('AllowedOAuthFlows')
+
+    if 'ALLOW_ADMIN_USER_PASSWORD_AUTH' in flows:
+        # The server-side password-verification client. It must not be usable for
+        # signing in through the hosted UI, so it carries no OAuth flows at all.
+        check(f'{key}: password-auth client has no OAuth flows', not oauth, oauth)
+        check(f'{key}: password-auth client has no callback URLs',
+              not props.get('CallbackURLs'), props.get('CallbackURLs'))
+    else:
+        # The browser-facing client: authorization code + PKCE only, never implicit.
+        check(f'{key}: authorization code grant only', oauth == ['code'], oauth)
+        check(f'{key}: no password auth on the browser client',
+              'ALLOW_USER_PASSWORD_AUTH' not in flows and 'ALLOW_ADMIN_USER_PASSWORD_AUTH' not in flows,
+              flows)
 
 print()
 if failures:

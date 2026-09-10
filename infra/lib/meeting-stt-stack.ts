@@ -220,9 +220,12 @@ export class MeetingSttStack extends cdk.Stack {
       }),
     );
 
-    // User administration. Scoped to this pool, and deliberately excludes
-    // AdminSetUserPassword and AdminInitiateAuth: the invite flow never needs to
-    // set or use a password, so the API cannot take over an account.
+    // User administration, scoped to this pool.
+    //
+    // AdminSetUserPassword and AdminInitiateAuth are included for self-service
+    // password change only, and the handler gates them behind verifying the
+    // caller's current password. Without that check these two permissions would
+    // let a leaked ID token take over any account.
     apiFn.addToRolePolicy(
       new iam.PolicyStatement({
         actions: [
@@ -234,6 +237,8 @@ export class MeetingSttStack extends cdk.Stack {
           'cognito-idp:ListUsers',
           'cognito-idp:ListGroups',
           'cognito-idp:CreateGroup',
+          'cognito-idp:AdminSetUserPassword',
+          'cognito-idp:AdminInitiateAuth',
         ],
         resources: [userPool.userPoolArn],
       }),
@@ -304,6 +309,29 @@ export class MeetingSttStack extends cdk.Stack {
       accessTokenValidity: Duration.hours(8),
       refreshTokenValidity: Duration.days(30),
     });
+
+    /**
+     * A server-only client used solely to verify a user's current password before
+     * changing it. Kept separate from the SPA client so ADMIN_USER_PASSWORD_AUTH
+     * is never enabled on the client the browser holds, and given no OAuth flows
+     * so it cannot be used to sign in through the hosted UI.
+     */
+    const passwordCheckClient = userPool.addClient('PasswordCheck', {
+      generateSecret: false,
+      authFlows: { adminUserPassword: true },
+      // CDK enables the implicit grant by default, which would make this client
+      // usable for signing in through the hosted UI. Cognito rejects an empty
+      // OAuth block, so `disableOAuth` is the supported way to say "no hosted UI
+      // at all" — this client exists only to verify a password server-side.
+      disableOAuth: true,
+      preventUserExistenceErrors: true,
+      accessTokenValidity: Duration.minutes(5),
+      idTokenValidity: Duration.minutes(5),
+    });
+    apiFn.addEnvironment(
+      'USER_POOL_CLIENT_ID_FOR_AUTH',
+      passwordCheckClient.userPoolClientId,
+    );
 
     // The API reads these at cold start. Only the parameter names are compiled
     // into the function, so no resource dependency is introduced.

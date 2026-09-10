@@ -132,6 +132,11 @@ export const api = {
     return asJson(await request('/session'));
   },
 
+  /** Changes the signed-in user's own password. */
+  async changePassword(currentPassword: string, newPassword: string): Promise<void> {
+    await request('/password', { method: 'POST', body: { currentPassword, newPassword } });
+  },
+
   async meetings(fromUtc: string, toUtc: string): Promise<{ meetings: MeetingSummary[] }> {
     const q = new URLSearchParams({ from: fromUtc, to: toUtc });
     return asJson(await request(`/meetings?${q}`));
