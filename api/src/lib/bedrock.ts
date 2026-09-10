@@ -28,19 +28,48 @@ export interface ConverseResult {
   truncated: boolean;
 }
 
+/**
+ * Errors worth retrying: Bedrock returns these under transient load, and failing
+ * a meeting note because the service was briefly busy loses real work.
+ */
+const RETRYABLE = new Set([
+  'ServiceUnavailableException',
+  'ThrottlingException',
+  'ModelTimeoutException',
+  'InternalServerException',
+  'ModelNotReadyException',
+]);
+
+const MAX_ATTEMPTS = 4;
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 export async function converseDetailed(
   prompt: string,
   maxTokens = DEFAULT_MAX_TOKENS,
 ): Promise<ConverseResult> {
-  const res = await client.send(
-    new ConverseCommand({
-      modelId: MODEL_ID,
-      messages: [{ role: 'user', content: [{ text: prompt }] }],
-      // No `temperature`: Sonnet 5 rejects it as deprecated ("`temperature` is
-      // deprecated for this model") and the whole call fails.
-      inferenceConfig: { maxTokens },
-    }),
-  );
+  const command = new ConverseCommand({
+    modelId: MODEL_ID,
+    messages: [{ role: 'user', content: [{ text: prompt }] }],
+    // No `temperature`: Sonnet 5 rejects it as deprecated ("`temperature` is
+    // deprecated for this model") and the whole call fails.
+    inferenceConfig: { maxTokens },
+  });
+
+  let res;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      res = await client.send(command);
+      break;
+    } catch (err) {
+      const name = (err as Error).name;
+      if (!RETRYABLE.has(name) || attempt >= MAX_ATTEMPTS) throw err;
+      // Exponential backoff with jitter, so concurrent retries do not align.
+      const delay = 2 ** attempt * 1000 + Math.floor(Math.random() * 1000);
+      console.warn(`Bedrock ${name} on attempt ${attempt}; retrying in ${delay}ms`);
+      await sleep(delay);
+    }
+  }
 
   const text = res.output?.message?.content?.map((c) => c.text ?? '').join('') ?? '';
   if (!text.trim()) {

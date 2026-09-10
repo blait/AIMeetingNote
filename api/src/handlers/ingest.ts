@@ -144,8 +144,10 @@ export const handler = async (event: S3ObjectCreatedEvent): Promise<void> => {
     jobName,
     attempt,
     failureReason: undefined,
-    // The calendar index key must reflect the settled start time.
-    ...keys.gsi1(meeting.owner, timing.startUtc),
+    // The calendar index is keyed by TEAM, not by uploader. Passing `owner` here
+    // wrote TEAM#<sub>, which no query ever looks for, so the meeting vanished
+    // from the list the moment ingest touched it.
+    ...keys.gsi1(meeting.teamId ?? `personal-${meeting.owner}`, timing.startUtc),
   });
 
   await startTranscription({
