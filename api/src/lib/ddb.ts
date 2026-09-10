@@ -67,6 +67,8 @@ export interface MeetingItem {
   dialogueTextKey?: string;
   noteKey?: string;
   notePreview?: string;
+  /** Set when a human edited the note, so regeneration can warn before discarding it. */
+  noteEditedAt?: string;
   speakers?: string[];
   speakerMap?: Record<string, string>;
   jobName?: string;

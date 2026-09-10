@@ -182,6 +182,7 @@ export const handler = async (event: FunctionUrlEvent): Promise<Reply> => {
       if (method === 'DELETE' && !sub) return await deleteRoute(meeting);
       if (method === 'GET' && sub === '/transcript') return await transcriptRoute(meeting);
       if (method === 'GET' && sub === '/note') return await noteRoute(meeting);
+      if (method === 'PUT' && sub === '/note') return await saveNoteRoute(meeting, event);
       if (method === 'PATCH' && !sub) return await patchRoute(meeting, event);
       if (method === 'POST' && sub === '/speakers') return await speakersRoute(meeting, event);
       if (method === 'POST' && sub === '/regenerate-note') return await regenerateRoute(meeting);
@@ -340,6 +341,41 @@ async function transcriptRoute(meeting: MeetingItem): Promise<Reply> {
 async function noteRoute(meeting: MeetingItem): Promise<Reply> {
   if (!meeting.noteKey) throw new NotFound('Note not ready');
   return text(200, await getText(meeting.noteKey), 'text/markdown; charset=utf-8');
+}
+
+/** An hour-long meeting note runs ~10 KB; this leaves generous headroom. */
+const MAX_NOTE_BYTES = 256 * 1024;
+
+/**
+ * Saves a hand-edited note.
+ *
+ * The edit is marked so regeneration cannot silently discard it: an LLM rewrite
+ * would otherwise overwrite work the user typed by hand.
+ */
+async function saveNoteRoute(meeting: MeetingItem, event: FunctionUrlEvent): Promise<Reply> {
+  const body = parseBody<{ note?: string }>(event);
+  if (typeof body.note !== 'string') throw new BadRequest('note is required');
+
+  const note = body.note.trim();
+  if (!note) throw new BadRequest('빈 노트는 저장할 수 없습니다');
+  if (Buffer.byteLength(note, 'utf8') > MAX_NOTE_BYTES) {
+    throw new BadRequest('노트가 너무 깁니다 (최대 256KB)');
+  }
+
+  // Reuse the existing key so the note keeps one canonical location, and create
+  // one for a meeting whose generation failed but which the user wants to write up.
+  const noteKey = meeting.noteKey ?? `notes/${meeting.meetingId}/note.md`;
+  await putText(noteKey, note, 'text/markdown; charset=utf-8');
+
+  await updateMeeting(meeting.meetingId, {
+    noteKey,
+    notePreview: note.slice(0, 500),
+    noteEditedAt: new Date().toISOString(),
+    // A meeting whose note was written by hand is done, whatever the pipeline said.
+    ...(meeting.status === 'FAILED' ? { status: 'DONE' as const, failureReason: undefined } : {}),
+  });
+
+  return json(200, { message: 'Saved', noteKey });
 }
 
 /** Edits the calendar entry: title, time, attendees, free-text notes. */

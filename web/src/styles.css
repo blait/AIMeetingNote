@@ -699,3 +699,32 @@ h3 { font-size: 13px; margin: 0; text-transform: uppercase; letter-spacing: 0.05
 /* Dismissible so a stale message cannot linger. */
 .alert.error { display: flex; align-items: flex-start; gap: 12px; justify-content: space-between; }
 .alert.error > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+
+
+/* ---- note editor ---- */
+.note-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  /* Fill the reader so the textarea has a height to grow into; without this the
+     flex child collapsed to its content and rendered as a tiny box. */
+  min-height: 65vh;
+}
+.ne-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+/* The spacer must be able to grow, or the buttons sit on top of the label. */
+.ne-bar .spacer { flex: 1 1 auto; }
+.ne-input {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 55vh;
+  padding: 14px 16px;
+  resize: vertical;
+  /* Monospace: the content is markdown being edited as source. */
+  font: 13px/1.7 ui-monospace, SFMono-Regular, Menlo, 'Apple SD Gothic Neo', monospace;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+  tab-size: 2;
+}
+.ne-input:focus { outline: none; border-color: var(--accent); }

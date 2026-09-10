@@ -38,6 +38,12 @@ export function MeetingPanel({ meeting, showOwner, onChanged, onClose }: Props) 
   const [busy, setBusy] = useState(false);
   const [editing, setEditing] = useState(false);
 
+  // Editing the note keeps its own draft, so an accidental tab switch or a
+  // background refresh cannot discard typing in progress.
+  const [editingNote, setEditingNote] = useState(false);
+  const [noteDraft, setNoteDraft] = useState('');
+  const [savingNote, setSavingNote] = useState(false);
+
   const [speakerDraft, setSpeakerDraft] = useState<Record<string, string>>({});
   const [titleDraft, setTitleDraft] = useState('');
   const [startDraft, setStartDraft] = useState('');
@@ -49,6 +55,7 @@ export function MeetingPanel({ meeting, showOwner, onChanged, onClose }: Props) 
     setTranscript(undefined);
     setError(undefined);
     setEditing(false);
+    setEditingNote(false);
     setSpeakerDraft(meeting.speakerMap ?? {});
     setTitleDraft(meeting.title ?? '');
     setStartDraft(toLocalInputValue(meeting.startUtc));
@@ -131,6 +138,11 @@ export function MeetingPanel({ meeting, showOwner, onChanged, onClose }: Props) 
           {meeting.timeSource && (
             <span className="hint" title={TIME_SOURCE_HINT[meeting.timeSource]}>
               {TIME_SOURCE_LABEL[meeting.timeSource]}
+            </span>
+          )}
+          {meeting.noteEditedAt && (
+            <span className="hint" title={`${kstDateTime(meeting.noteEditedAt)}에 직접 수정`}>
+              직접 수정됨
             </span>
           )}
         </div>
@@ -237,19 +249,38 @@ export function MeetingPanel({ meeting, showOwner, onChanged, onClose }: Props) 
           복사
         </button>
         <span className="spacer" />
+        {tab === 'note' && note !== undefined && !editingNote && (
+          <button
+            className="ghost small"
+            onClick={() => {
+              setNoteDraft(note);
+              setEditingNote(true);
+            }}
+          >
+            노트 수정
+          </button>
+        )}
         <button className="ghost small" onClick={() => setEditing((v) => !v)}>
-          편집
+          일정
         </button>
         {meeting.status === 'DONE' && (
           <button
             className="ghost small"
-            disabled={busy}
-            onClick={() =>
+            disabled={busy || editingNote}
+            onClick={() => {
+              // Regeneration overwrites the note, so hand-written work needs a
+              // confirmation before it is thrown away.
+              if (
+                meeting.noteEditedAt &&
+                !window.confirm('직접 수정한 노트가 AI 생성 내용으로 덮어써집니다. 계속할까요?')
+              ) {
+                return;
+              }
               void run(async () => {
                 await api.regenerateNote(meeting.meetingId);
                 setNote(undefined);
-              })
-            }
+              });
+            }}
           >
             노트 재생성
           </button>
@@ -279,6 +310,49 @@ export function MeetingPanel({ meeting, showOwner, onChanged, onClose }: Props) 
         ) : tab === 'note' ? (
           note === undefined ? (
             <p className="muted">불러오는 중…</p>
+          ) : editingNote ? (
+            <div className="note-editor">
+              <div className="ne-bar">
+                <span className="muted small">마크다운으로 작성합니다</span>
+                <span className="spacer" />
+                <button
+                  className="primary small"
+                  disabled={savingNote || !noteDraft.trim()}
+                  onClick={() => {
+                    setSavingNote(true);
+                    setError(undefined);
+                    void api
+                      .saveNote(meeting.meetingId, noteDraft)
+                      .then(() => {
+                        setNote(noteDraft);
+                        setEditingNote(false);
+                        onChanged();
+                      })
+                      .catch((err) => setError((err as Error).message))
+                      .finally(() => setSavingNote(false));
+                  }}
+                >
+                  {savingNote ? '저장 중…' : '저장'}
+                </button>
+                <button
+                  className="ghost small"
+                  disabled={savingNote}
+                  onClick={() => {
+                    if (noteDraft !== note && !window.confirm('수정한 내용을 버릴까요?')) return;
+                    setEditingNote(false);
+                  }}
+                >
+                  취소
+                </button>
+              </div>
+              <textarea
+                className="ne-input"
+                value={noteDraft}
+                onChange={(e) => setNoteDraft(e.target.value)}
+                spellCheck={false}
+                autoFocus
+              />
+            </div>
           ) : (
             <Markdown source={note} />
           )

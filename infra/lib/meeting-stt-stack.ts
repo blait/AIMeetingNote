@@ -324,7 +324,10 @@ export class MeetingSttStack extends cdk.Stack {
     dataBucket.grantPut(apiFn, 'uploads/*');
     dataBucket.grantRead(apiFn, 'transcripts/*');
     dataBucket.grantRead(apiFn, 'notes/*');
+    // Transcripts are rewritten when speakers are renamed; notes when a user
+    // edits one by hand.
     dataBucket.grantWrite(apiFn, 'transcripts/*');
+    dataBucket.grantWrite(apiFn, 'notes/*');
 
     dataBucket.grantRead(ingestFn, 'uploads/*');
     // Because StartTranscriptionJob passes OutputBucketName *without* a

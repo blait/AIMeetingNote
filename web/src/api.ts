@@ -60,6 +60,8 @@ export interface MeetingSummary {
   speakers?: string[];
   speakerMap?: Record<string, string>;
   notePreview?: string;
+  /** Set when a human edited the note; regeneration warns before discarding it. */
+  noteEditedAt?: string;
   failureReason?: string;
 }
 
@@ -141,6 +143,14 @@ export const api = {
 
   async note(meetingId: string): Promise<string> {
     return (await request(`/meetings/${encodeURIComponent(meetingId)}/note`)).text();
+  },
+
+  /** Overwrites the note with hand-edited markdown. */
+  async saveNote(meetingId: string, note: string): Promise<void> {
+    await request(`/meetings/${encodeURIComponent(meetingId)}/note`, {
+      method: 'PUT',
+      body: { note },
+    });
   },
 
   async createUpload(args: {
