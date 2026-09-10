@@ -14,11 +14,21 @@ interface Props {
   onCreated: () => void;
   /** Tells the parent to re-read the local recording store. */
   onRecordingStored: () => void;
+  /** Reports which local recording is live, so the pending list can skip it. */
+  onActiveSessionChange: (sessionId?: string) => void;
+  /** Errors render outside the header, which has no room for a long message. */
+  onError: (message: string) => void;
 }
 
 type Phase = 'idle' | 'recording' | 'paused' | 'uploading';
 
-export function CaptureBar({ anchorDay, onCreated, onRecordingStored }: Props) {
+export function CaptureBar({
+  anchorDay,
+  onCreated,
+  onRecordingStored,
+  onActiveSessionChange,
+  onError,
+}: Props) {
   const fileInput = useRef<HTMLInputElement>(null);
   const recorder = useRef<MeetingRecorder | null>(null);
 
@@ -65,11 +75,13 @@ export function CaptureBar({ anchorDay, onCreated, onRecordingStored }: Props) {
     setError(undefined);
     const rec = new MeetingRecorder();
     try {
-      await rec.start();
+      const sessionId = await rec.start();
       recorder.current = rec;
       setElapsed(0);
       setPhase('recording');
-      // The session now exists locally, so show it even before it finishes.
+      // Mark it live before refreshing, so the pending list does not prune a
+      // recording that has not produced its first chunk yet.
+      onActiveSessionChange(sessionId);
       onRecordingStored();
     } catch (err) {
       setError((err as Error).message);
@@ -90,7 +102,8 @@ export function CaptureBar({ anchorDay, onCreated, onRecordingStored }: Props) {
     try {
       const result = await rec.stop();
       recorder.current = null;
-      // Surface it in the pending list immediately, before the upload is tried.
+      // No longer live: it may now appear in the pending list.
+      onActiveSessionChange(undefined);
       onRecordingStored();
 
       const session = await getSession(result.sessionId);
@@ -112,10 +125,9 @@ export function CaptureBar({ anchorDay, onCreated, onRecordingStored }: Props) {
         result.sessionId,
       );
     } catch (err) {
-      setError(
-        `${(err as Error).message} — 녹음은 "업로드되지 않은 녹음" 목록에 보관되어 있습니다.`,
-      );
+      setError(`${(err as Error).message} 아래 목록에서 다시 업로드할 수 있습니다.`);
       setPhase('idle');
+      onActiveSessionChange(undefined);
       onRecordingStored();
     }
   }
@@ -126,6 +138,7 @@ export function CaptureBar({ anchorDay, onCreated, onRecordingStored }: Props) {
     recorder.current = null;
     setPhase('idle');
     setElapsed(0);
+    onActiveSessionChange(undefined);
     onRecordingStored();
   }
 
@@ -213,6 +226,13 @@ export function CaptureBar({ anchorDay, onCreated, onRecordingStored }: Props) {
   }
 
   const busy = phase === 'uploading' || progress !== undefined;
+
+  // Errors are reported upward rather than rendered here: this component sits in
+  // the header, where a long message squeezed the sibling text into a vertical
+  // column one character wide.
+  useEffect(() => {
+    if (error) onError(error);
+  }, [error, onError]);
 
   return (
     <div className={`capture ${dragging ? 'dragging' : ''}`}>
@@ -352,7 +372,6 @@ export function CaptureBar({ anchorDay, onCreated, onRecordingStored }: Props) {
         </div>
       )}
 
-      {error && <div className="alert error">{error}</div>}
     </div>
   );
 }

@@ -26,6 +26,12 @@ interface Row extends RecordingSession {
 interface Props {
   /** Bumped by the parent after a recording finishes, to re-read the store. */
   reloadKey: number;
+  /**
+   * The recording currently in progress, if any. It is excluded from this list —
+   * the header already shows it live — while a session merely *left* in the
+   * recording state (a page that died mid-recording) is included as orphaned.
+   */
+  activeSessionId?: string;
   onUploaded: () => void;
 }
 
@@ -41,7 +47,7 @@ function filenameFor(session: RecordingSession): string {
   return `recording-${stamp}.${extensionFor(session.mimeType)}`;
 }
 
-export function PendingRecordings({ reloadKey, onUploaded }: Props) {
+export function PendingRecordings({ reloadKey, activeSessionId, onUploaded }: Props) {
   const [rows, setRows] = useState<Row[]>([]);
   const [busyId, setBusyId] = useState<string>();
   const [progress, setProgress] = useState<number>();
@@ -53,19 +59,23 @@ export function PendingRecordings({ reloadKey, onUploaded }: Props) {
       const withSize = await Promise.all(
         sessions.map(async (s) => ({ ...s, bytes: await sessionSize(s.id) })),
       );
-      // Below this there is no recoverable audio — a stray tap on record, not a
-      // meeting. Showing it would be alarming for no reason.
+      // The in-progress recording is never listed or pruned here. It has no
+      // chunks yet — MediaRecorder only hands over data every few seconds — so
+      // treating it as empty deleted live recordings outright.
+      const candidates = withSize.filter((r) => r.id !== activeSessionId);
+
+      // Below this there is no recoverable audio: a stray tap on record, not a
+      // meeting. Orphaned recordings are kept regardless of state.
       const MIN_USEFUL_BYTES = 2048;
-      const useful = withSize.filter((r) => r.bytes >= MIN_USEFUL_BYTES);
-      // Silently drop the empty ones so they do not accumulate.
-      for (const row of withSize) {
+      for (const row of candidates) {
         if (row.bytes < MIN_USEFUL_BYTES) void deleteSession(row.id).catch(() => undefined);
       }
-      setRows(useful);
+
+      setRows(candidates.filter((r) => r.bytes >= MIN_USEFUL_BYTES));
     } catch (err) {
       setError((err as Error).message);
     }
-  }, []);
+  }, [activeSessionId]);
 
   useEffect(() => {
     void load();

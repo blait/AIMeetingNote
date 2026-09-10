@@ -695,3 +695,7 @@ h3 { font-size: 13px; margin: 0; text-transform: uppercase; letter-spacing: 0.05
   .cd-head { flex-wrap: wrap; }
   .cd-head strong { min-width: 0; }
 }
+
+/* Dismissible so a stale message cannot linger. */
+.alert.error { display: flex; align-items: flex-start; gap: 12px; justify-content: space-between; }
+.alert.error > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }

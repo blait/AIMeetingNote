@@ -29,6 +29,7 @@ export function App({ config }: { config: AppConfig }) {
   const [error, setError] = useState<string>();
   const [loading, setLoading] = useState(true);
   const [recordingsKey, setRecordingsKey] = useState(0);
+  const [activeSessionId, setActiveSessionId] = useState<string>();
   const [showAdmin, setShowAdmin] = useState(false);
   const [showMenu, setShowMenu] = useState(false);
 
@@ -161,6 +162,8 @@ export function App({ config }: { config: AppConfig }) {
             void refresh();
           }}
           onRecordingStored={() => setRecordingsKey((k) => k + 1)}
+          onActiveSessionChange={setActiveSessionId}
+          onError={setError}
         />
 
         <div className="topbar-right">
@@ -224,10 +227,18 @@ export function App({ config }: { config: AppConfig }) {
         </div>
       </header>
 
-      {error && <div className="alert error">{error}</div>}
+      {error && (
+        <div className="alert error">
+          <span>{error}</span>
+          <button className="ghost small" onClick={() => setError(undefined)}>
+            닫기
+          </button>
+        </div>
+      )}
 
       <PendingRecordings
         reloadKey={recordingsKey}
+        activeSessionId={activeSessionId}
         onUploaded={() => {
           setRecordingsKey((k) => k + 1);
           setSelectedId(undefined);
