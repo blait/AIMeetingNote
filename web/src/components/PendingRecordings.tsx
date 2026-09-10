@@ -16,6 +16,7 @@ import {
   updateSession,
 } from '../recordingStore';
 import type { RecordingSession } from '../recordingStore';
+import { recoverOrphanedChunks } from '../recovery';
 import { extensionFor } from '../recorder';
 import { formatElapsed, kstDateTime, toLocalInputValue } from '../time';
 
@@ -55,6 +56,13 @@ export function PendingRecordings({ reloadKey, activeSessionId, onUploaded }: Pr
 
   const load = useCallback(async () => {
     try {
+      // Audio whose session row was lost still has its chunks on disk; rebuild
+      // the row so it becomes visible and uploadable again.
+      const recovered = await recoverOrphanedChunks();
+      if (recovered > 0) {
+        console.log(`Recovered ${recovered} orphaned recording(s)`);
+      }
+
       const sessions = await listSessions();
       const withSize = await Promise.all(
         sessions.map(async (s) => ({ ...s, bytes: await sessionSize(s.id) })),
@@ -159,7 +167,11 @@ export function PendingRecordings({ reloadKey, activeSessionId, onUploaded }: Pr
               {formatElapsed(row.durationSec)} · {formatBytes(row.bytes)}
               {row.state === 'recording' && ' · 녹음 중 중단됨'}
             </span>
-            {row.lastError && <span className="pr-error">업로드 실패: {row.lastError}</span>}
+            {row.lastError && (
+              <span className="pr-error">
+                {row.lastError.startsWith('세션 정보가') ? row.lastError : `업로드 실패: ${row.lastError}`}
+              </span>
+            )}
           </div>
 
           {busyId === row.id ? (
