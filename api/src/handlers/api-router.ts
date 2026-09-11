@@ -12,7 +12,7 @@ import { PutObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { InvokeCommand, LambdaClient } from '@aws-sdk/client-lambda';
 import { ulid } from 'ulid';
-import { authenticate, Forbidden, requireAdmin, Unauthorized } from '../lib/auth';
+import { authenticate, Forbidden, personalTeam, requireAdmin, Unauthorized } from '../lib/auth';
 import type { Caller } from '../lib/auth';
 import {
   deleteMeeting,
@@ -37,6 +37,7 @@ import {
   listUsers,
   removeFromAdmins,
   removeFromTeam,
+  resetTemporaryPassword,
   UserError,
 } from '../lib/users';
 import { DATA_BUCKET, getJson, getText, putText, s3 } from '../lib/s3io';
@@ -161,6 +162,11 @@ export const handler = async (event: FunctionUrlEvent): Promise<Reply> => {
           }
           return json(200, { message: 'Updated' });
         }
+        if (method === 'POST' && sub === '/reset-password') {
+          // Re-issues a temporary password for a user who never signed in or
+          // whose seven-day window lapsed.
+          return json(200, { temporaryPassword: await resetTemporaryPassword(username) });
+        }
         if (method === 'POST' && sub === '/admin') {
           const body = parseBody<{ remove?: boolean }>(event);
           if (body.remove) {
@@ -185,7 +191,7 @@ export const handler = async (event: FunctionUrlEvent): Promise<Reply> => {
       if (method === 'GET' && sub === '/transcript') return await transcriptRoute(meeting);
       if (method === 'GET' && sub === '/note') return await noteRoute(meeting);
       if (method === 'PUT' && sub === '/note') return await saveNoteRoute(meeting, event);
-      if (method === 'PATCH' && !sub) return await patchRoute(meeting, event);
+      if (method === 'PATCH' && !sub) return await patchRoute(caller, meeting, event);
       if (method === 'POST' && sub === '/speakers') return await speakersRoute(meeting, event);
       if (method === 'POST' && sub === '/regenerate-note') return await regenerateRoute(meeting);
     }
@@ -246,6 +252,8 @@ function sessionRoute(caller: Caller): Reply {
     primaryTeam: caller.primaryTeam,
     isPersonal: caller.primaryTeam.startsWith('personal-'),
     isAdmin: caller.isAdmin,
+    /** The caller's own private team id, so the UI can label and select it. */
+    personalTeam: personalTeam(caller.sub),
   });
 }
 
@@ -401,16 +409,51 @@ async function saveNoteRoute(meeting: MeetingItem, event: FunctionUrlEvent): Pro
 }
 
 /** Edits the calendar entry: title, time, attendees, free-text notes. */
-async function patchRoute(meeting: MeetingItem, event: FunctionUrlEvent): Promise<Reply> {
+async function patchRoute(
+  caller: Caller,
+  meeting: MeetingItem,
+  event: FunctionUrlEvent,
+): Promise<Reply> {
   const body = parseBody<{
     title?: string;
     startUtc?: string;
     durationSec?: number;
     attendees?: string[];
     notes?: string;
+    teamId?: string;
   }>(event);
 
   const patch: Partial<MeetingItem> = {};
+
+  /**
+   * Reassigning the team changes who can see the meeting, so it is restricted to
+   * the uploader and admins — a teammate should not be able to move a colleague's
+   * meeting out of the shared calendar, nor push a private one into it.
+   *
+   * The destination must be a team the caller belongs to, or they could hand a
+   * meeting to a team they cannot see and lose it.
+   */
+  if (body.teamId !== undefined) {
+    const isOwner = meeting.owner === caller.sub;
+    if (!isOwner && !caller.isAdmin) {
+      throw new Forbidden('회의를 올린 사람 또는 관리자만 팀을 바꿀 수 있습니다');
+    }
+
+    const target = body.teamId.trim().toLowerCase();
+    // `personal` is the UI's word for the caller's own private team.
+    const resolved = target === 'personal' ? personalTeam(caller.sub) : target;
+
+    if (!caller.teams.includes(resolved)) {
+      throw new BadRequest('본인이 속한 팀으로만 옮길 수 있습니다');
+    }
+
+    patch.teamId = resolved;
+    // The calendar index is keyed by team, so moving teams re-keys the entry.
+    Object.assign(
+      patch,
+      keys.gsi1(resolved, body.startUtc ? parseInstant(body.startUtc, 'startUtc') : meeting.startUtc),
+    );
+  }
 
   if (body.title !== undefined) {
     const title = body.title.trim();
@@ -425,8 +468,10 @@ async function patchRoute(meeting: MeetingItem, event: FunctionUrlEvent): Promis
     patch.timeSource = 'user';
     const duration = body.durationSec ?? meeting.durationSec;
     if (duration) patch.endUtc = new Date(Date.parse(startUtc) + duration * 1000).toISOString();
-    // Moving the meeting moves its position in the calendar index.
-    Object.assign(patch, keys.gsi1(meeting.teamId ?? `personal-${meeting.owner}`, startUtc));
+    // Moving the meeting moves its position in the calendar index. Use the
+    // team being set in this same request when there is one, so the two edits
+    // do not fight over the key.
+    Object.assign(patch, keys.gsi1(patch.teamId ?? meeting.teamId ?? `personal-${meeting.owner}`, startUtc));
   }
 
   if (body.durationSec !== undefined) {

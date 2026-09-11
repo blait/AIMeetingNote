@@ -2,7 +2,8 @@
  * User administration, visible only to members of the `admins` group.
  *
  * Self-signup is deliberately off, so this is how people get accounts: an admin
- * invites an email into a team and Cognito sends the temporary password.
+ * creates one and hands over the temporary password directly. Email was tried and
+ * abandoned — see lib/users.ts for why none of it reached the recipient.
  */
 import { useEffect, useState } from 'react';
 import { api } from '../api';
@@ -26,6 +27,12 @@ export function AdminPanel({ currentEmail, onClose, onChanged }: Props) {
   const [email, setEmail] = useState('');
   const [teamId, setTeamId] = useState('');
   const [asAdmin, setAsAdmin] = useState(false);
+
+  /**
+   * Credentials to hand over. Held in memory only — the temporary password is
+   * never stored, so this is the single chance to copy it.
+   */
+  const [handover, setHandover] = useState<{ email: string; password: string }>();
 
   async function load() {
     try {
@@ -61,10 +68,15 @@ export function AdminPanel({ currentEmail, onClose, onChanged }: Props) {
   return (
     <div className="panel admin">
       <div className="ph-row">
-        <h2>사용자 관리</h2>
-        <button className="ghost icon" onClick={onClose} aria-label="닫기">
-          ✕
-        </button>
+        <div>
+          {/* Reads as navigation because that is what it is: this panel replaces
+              the note in place rather than floating above it, so "close" was the
+              wrong verb. */}
+          <button className="ghost small back" onClick={onClose}>
+            ‹ 회의로 돌아가기
+          </button>
+          <h2>사용자 관리</h2>
+        </div>
       </div>
 
       {error && <div className="alert error">{error}</div>}
@@ -80,10 +92,12 @@ export function AdminPanel({ currentEmail, onClose, onChanged }: Props) {
             return;
           }
           void run(async () => {
-            await api.inviteUser({ email: email.trim(), teamId: team, asAdmin });
+            const created = email.trim();
+            const res = await api.inviteUser({ email: created, teamId: team, asAdmin });
+            setHandover({ email: created, password: res.user.temporaryPassword });
             setEmail('');
             setAsAdmin(false);
-          }, `${email.trim()} 에게 초대 메일을 보냈습니다. 임시 비밀번호가 담겨 있습니다.`);
+          });
         }}
       >
         <h3>사용자 초대</h3>
@@ -122,9 +136,54 @@ export function AdminPanel({ currentEmail, onClose, onChanged }: Props) {
           입력하면 팀이 생성됩니다.
         </p>
         <button className="primary" type="submit" disabled={busy}>
-          초대 메일 보내기
+          계정 만들기
         </button>
       </form>
+
+      {handover && (
+        <div className="handover">
+          <strong>계정이 만들어졌습니다. 아래 정보를 본인에게 전달하세요.</strong>
+          <p className="muted small">
+            임시 비밀번호는 저장되지 않으므로 이 창을 닫으면 다시 볼 수 없습니다. 첫 로그인 때
+            본인이 새 비밀번호를 정하게 됩니다. 7일 안에 로그인해야 합니다.
+          </p>
+          <div className="ho-row">
+            <span className="ho-label">주소</span>
+            <code>{window.location.origin}</code>
+          </div>
+          <div className="ho-row">
+            <span className="ho-label">아이디</span>
+            <code>{handover.email}</code>
+          </div>
+          <div className="ho-row">
+            <span className="ho-label">임시 비밀번호</span>
+            <code className="ho-secret">{handover.password}</code>
+          </div>
+          <div className="cf-actions">
+            <button
+              className="primary small"
+              onClick={() =>
+                void navigator.clipboard.writeText(
+                  [
+                    '미팅 노트에 초대되었습니다.',
+                    '',
+                    `주소: ${window.location.origin}`,
+                    `아이디: ${handover.email}`,
+                    `임시 비밀번호: ${handover.password}`,
+                    '',
+                    '첫 로그인 시 새 비밀번호를 정하게 됩니다. 7일 안에 로그인해 주세요.',
+                  ].join('\n'),
+                )
+              }
+            >
+              안내문 전체 복사
+            </button>
+            <button className="ghost small" onClick={() => setHandover(undefined)}>
+              닫기
+            </button>
+          </div>
+        </div>
+      )}
 
       <h3>사용자 {users.length}명</h3>
       <div className="user-list">
@@ -137,8 +196,8 @@ export function AdminPanel({ currentEmail, onClose, onChanged }: Props) {
                 {u.isAdmin && <span className="badge done">관리자</span>}
                 {isSelf && <span className="badge pending">나</span>}
                 {u.status === 'FORCE_CHANGE_PASSWORD' && (
-                  <span className="badge working" title="초대 메일의 임시 비밀번호로 첫 로그인 대기 중">
-                    초대됨
+                  <span className="badge working" title="임시 비밀번호로 첫 로그인 대기 중">
+                    로그인 대기
                   </span>
                 )}
               </div>
@@ -182,6 +241,21 @@ export function AdminPanel({ currentEmail, onClose, onChanged }: Props) {
               </div>
 
               <div className="ur-actions">
+                {u.status === 'FORCE_CHANGE_PASSWORD' && (
+                  <button
+                    className="ghost small"
+                    disabled={busy}
+                    title="임시 비밀번호를 다시 발급합니다"
+                    onClick={() =>
+                      void run(async () => {
+                        const res = await api.resetTemporaryPassword(u.username);
+                        setHandover({ email: u.email ?? u.username, password: res.temporaryPassword });
+                      })
+                    }
+                  >
+                    비밀번호 재발급
+                  </button>
+                )}
                 {!isSelf && (
                   <>
                     <button

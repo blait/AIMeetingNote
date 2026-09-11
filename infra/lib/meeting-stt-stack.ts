@@ -25,6 +25,13 @@ const WEB_DIST = path.join(__dirname, '..', '..', 'web', 'dist');
 /** Bedrock model used for note generation. Verified working in this account. */
 const BEDROCK_MODEL_ID = 'global.anthropic.claude-sonnet-5';
 
+/**
+ * Verified SES sender for invitation mail. Set via `-c sesSender=...` or the
+ * SES_SENDER_EMAIL environment variable; empty means use Cognito's built-in
+ * sender, whose mail Gmail tends to discard.
+ */
+const SES_SENDER = process.env.SES_SENDER_EMAIL ?? '';
+
 export class MeetingSttStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
     super(scope, id, props);
@@ -100,9 +107,26 @@ export class MeetingSttStack extends cdk.Stack {
         requireSymbols: true,
       },
       accountRecovery: cognito.AccountRecovery.EMAIL_ONLY,
-      // Cognito sends the invitation itself, so no mail infrastructure is
-      // needed. The default sender is capped near 50 messages a day, which is
-      // ample for invitations but not for bulk mail.
+      /**
+       * Send through SES when a verified sender is configured.
+       *
+       * Cognito's built-in sender uses a shared `verificationemail.com` address
+       * that Gmail routinely drops — an invitation to a Gmail account never
+       * arrived — and it is capped near 50 messages a day. SES sends from an
+       * address you control, so delivery is attributable and the cap is the
+       * account's own.
+       *
+       * Falls back to the built-in sender when SES_SENDER_EMAIL is unset, so a
+       * fresh deployment works before any address is verified.
+       */
+      email: SES_SENDER
+        ? cognito.UserPoolEmail.withSES({
+            fromEmail: SES_SENDER,
+            fromName: '미팅 노트',
+            // The verified identity lives in this stack's own region.
+            sesRegion: this.region,
+          })
+        : cognito.UserPoolEmail.withCognito(),
       userInvitation: {
         emailSubject: '미팅 노트 계정이 생성되었습니다',
         emailBody: [

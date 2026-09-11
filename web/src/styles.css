@@ -758,3 +758,48 @@ h3 { font-size: 13px; margin: 0; text-transform: uppercase; letter-spacing: 0.05
 .pw-rules .met { color: var(--done); }
 .pw-error { margin: 0; font-size: 12px; color: var(--failed); }
 .pw-done { color: var(--done); font-weight: 600; margin: 14px 0 6px; }
+
+/* ---- invite handover: shown once, so make it hard to miss ---- */
+.handover {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px;
+  margin-bottom: 20px;
+  background: rgba(70, 185, 90, 0.09);
+  border: 1px solid var(--done);
+  border-radius: var(--radius);
+}
+.ho-row { display: flex; align-items: center; gap: 10px; }
+.ho-label { min-width: 92px; color: var(--muted); font-size: 12px; flex-shrink: 0; }
+.handover code {
+  padding: 3px 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  overflow-wrap: anywhere;
+}
+/* The one value that cannot be recovered later. */
+.handover code.ho-secret { color: var(--done); font-weight: 600; font-size: 14px; }
+
+/* A back action, not a dismiss: the admin panel replaces the note in place. */
+.panel.admin .ph-row { align-items: center; }
+button.back { margin-bottom: 8px; padding-left: 4px; }
+
+/* ---- sharing scope: who can see a note ---- */
+.scope {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: help;
+}
+.scope.shared { color: var(--accent); background: var(--accent-dim); border: 1px solid rgba(91, 149, 255, 0.4); }
+/* Private is the exception in a team calendar, so it reads as a warning colour. */
+.scope.private { color: var(--working); background: rgba(217, 161, 58, 0.12); border: 1px solid rgba(217, 161, 58, 0.4); }
+.mi-lock { font-size: 11px; }

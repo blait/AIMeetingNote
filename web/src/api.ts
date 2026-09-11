@@ -29,6 +29,8 @@ export interface Session {
   /** True when the caller has no shared team, so uploads stay private. */
   isPersonal: boolean;
   isAdmin: boolean;
+  /** The caller's own private team id, for labelling and selection. */
+  personalTeam: string;
 }
 
 export interface ManagedUser {
@@ -179,6 +181,8 @@ export const api = {
       durationSec?: number;
       attendees?: string[];
       notes?: string;
+      /** A team the caller belongs to, or 'personal' for their private team. */
+      teamId?: string;
     },
   ): Promise<void> {
     await request(`/meetings/${encodeURIComponent(meetingId)}`, { method: 'PATCH', body: patch });
@@ -205,8 +209,22 @@ export const api = {
     return asJson(await request('/admin/users'));
   },
 
-  async inviteUser(args: { email: string; teamId: string; asAdmin?: boolean }): Promise<void> {
-    await request('/admin/users', { method: 'POST', body: args });
+  /** Returns the temporary password to hand over; it is never stored. */
+  async inviteUser(args: {
+    email: string;
+    teamId: string;
+    asAdmin?: boolean;
+  }): Promise<{ user: ManagedUser & { temporaryPassword: string } }> {
+    return asJson(await request('/admin/users', { method: 'POST', body: args }));
+  },
+
+  /** Issues a fresh temporary password for a user who has not signed in yet. */
+  async resetTemporaryPassword(username: string): Promise<{ temporaryPassword: string }> {
+    return asJson(
+      await request(`/admin/users/${encodeURIComponent(username)}/reset-password`, {
+        method: 'POST',
+      }),
+    );
   },
 
   async setUserTeam(username: string, teamId: string, remove = false): Promise<void> {

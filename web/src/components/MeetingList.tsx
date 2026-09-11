@@ -104,6 +104,13 @@ export function MeetingList({
                   {m.status !== 'DONE' && <StatusBadge status={m.status} />}
                 </div>
                 <div className="mi-title">
+                  {/* A private meeting is worth flagging inline: everything else
+                      in a shared calendar is visible to the whole team. */}
+                  {m.teamId?.startsWith('personal-') && (
+                    <span className="mi-lock" title="나만 볼 수 있습니다">
+                      🔒{' '}
+                    </span>
+                  )}
                   {m.title ?? m.originalFilename ?? '제목 없음'}
                 </div>
                 {/* A snippet makes the list scannable without opening each note. */}

@@ -46,6 +46,19 @@ export function App({ config }: { config: AppConfig }) {
     setTokenProvider(() => auth.user?.id_token);
   }, [auth.user]);
 
+  // Escape leaves whatever is open, which is the first thing people try.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (showPassword) setShowPassword(false);
+      else if (showAdmin) setShowAdmin(false);
+      else if (showMenu) setShowMenu(false);
+      else if (showCalendar) setShowCalendar(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [showPassword, showAdmin, showMenu, showCalendar]);
+
   const refresh = useCallback(async () => {
     if (!auth.isAuthenticated) return;
     try {
@@ -209,12 +222,13 @@ export function App({ config }: { config: AppConfig }) {
                   </button>
                   {session?.isAdmin && (
                     <button
+                      className={showAdmin ? 'on' : ''}
                       onClick={() => {
-                        setShowAdmin(true);
+                        setShowAdmin(!showAdmin);
                         setShowMenu(false);
                       }}
                     >
-                      사용자 관리
+                      사용자 관리{showAdmin ? ' 닫기' : ''}
                     </button>
                   )}
                   <button
@@ -325,6 +339,7 @@ export function App({ config }: { config: AppConfig }) {
             <MeetingPanel
               meeting={selected}
               showOwner={!session?.isPersonal}
+              session={session}
               onChanged={refresh}
               onClose={() => setSelectedId(undefined)}
             />

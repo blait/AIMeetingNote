@@ -22,6 +22,7 @@ import {
   NotAuthorizedException,
   UsernameExistsException,
 } from '@aws-sdk/client-cognito-identity-provider';
+import { randomBytes } from 'node:crypto';
 import { ADMIN_GROUP, TEAM_GROUP_PREFIX } from './auth';
 
 const cognito = new CognitoIdentityProviderClient({});
@@ -127,17 +128,51 @@ export async function ensureTeamGroup(teamId: string): Promise<void> {
 }
 
 /**
- * Invites a user.
+ * Generates a temporary password the admin passes on out-of-band.
  *
- * Cognito emails the temporary password itself, so no mail infrastructure is
- * needed here. The default sender is capped around 50 messages a day, which is
- * ample for invitations but not for bulk mail.
+ * Satisfies the pool policy (12+, upper, lower, digit, symbol) and avoids
+ * ambiguous characters, since this gets read aloud or retyped from a chat message.
+ */
+function temporaryPassword(): string {
+  const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ'; // no I or O
+  const lower = 'abcdefghijkmnpqrstuvwxyz'; // no l or o
+  const digits = '23456789'; // no 0 or 1
+  const symbols = '!@#$%^&*';
+  const all = upper + lower + digits + symbols;
+
+  const pick = (set: string, n: number) =>
+    Array.from(randomBytes(n), (b) => set[b % set.length]).join('');
+
+  // One of each class first, so the policy is met regardless of the shuffle.
+  const required = pick(upper, 2) + pick(lower, 2) + pick(digits, 2) + pick(symbols, 2);
+  const filler = pick(all, 8);
+
+  // Fisher-Yates with random bytes, so class positions are not predictable.
+  const chars = (required + filler).split('');
+  const noise = randomBytes(chars.length);
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = noise[i]! % (i + 1);
+    [chars[i], chars[j]] = [chars[j]!, chars[i]!];
+  }
+  return chars.join('');
+}
+
+/**
+ * Invites a user without relying on email.
+ *
+ * Cognito's own invitation mail proved undeliverable here: its built-in sender is
+ * dropped by Gmail, and sending through SES from a naver.com address fails DKIM
+ * because that domain's DNS is not ours to configure — SES reported delivery while
+ * Gmail filtered it. So the temporary password is returned to the admin, who
+ * passes it on through a channel that actually works.
+ *
+ * The password is shown once and never stored: it lives only in this response.
  */
 export async function inviteUser(args: {
   email: string;
   teamId: string;
   asAdmin?: boolean;
-}): Promise<ManagedUser> {
+}): Promise<ManagedUser & { temporaryPassword: string }> {
   const email = args.email.trim().toLowerCase();
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     throw new UserError('올바른 이메일 주소가 아닙니다');
@@ -145,18 +180,23 @@ export async function inviteUser(args: {
   const teamId = validateTeamId(args.teamId);
   await ensureTeamGroup(teamId);
 
+  const tempPassword = temporaryPassword();
+
   try {
     await cognito.send(
       new AdminCreateUserCommand({
         UserPoolId: USER_POOL_ID,
         Username: email,
+        TemporaryPassword: tempPassword,
         UserAttributes: [
           { Name: 'email', Value: email },
           // Marked verified because an admin vouched for the address; without
           // this the user is forced through a second confirmation step.
           { Name: 'email_verified', Value: 'true' },
         ],
-        DesiredDeliveryMediums: ['EMAIL'],
+        // SUPPRESS: no mail is sent, because none of it arrives. The admin
+        // delivers the password instead.
+        MessageAction: 'SUPPRESS',
       }),
     );
   } catch (err) {
@@ -177,7 +217,33 @@ export async function inviteUser(args: {
   if (args.asAdmin) await addToAdmins(email);
 
   const { teams, isAdmin } = await groupsOf(email);
-  return { username: email, email, status: 'FORCE_CHANGE_PASSWORD', enabled: true, teams, isAdmin };
+  return {
+    username: email,
+    email,
+    status: 'FORCE_CHANGE_PASSWORD',
+    enabled: true,
+    teams,
+    isAdmin,
+    temporaryPassword: tempPassword,
+  };
+}
+
+/**
+ * Issues a fresh temporary password for a user who never signed in, or whose
+ * seven-day window lapsed.
+ */
+export async function resetTemporaryPassword(username: string): Promise<string> {
+  const tempPassword = temporaryPassword();
+  await cognito.send(
+    new AdminSetUserPasswordCommand({
+      UserPoolId: USER_POOL_ID,
+      Username: username,
+      Password: tempPassword,
+      // Temporary on purpose: the user must choose their own on first login.
+      Permanent: false,
+    }),
+  );
+  return tempPassword;
 }
 
 export async function addToTeam(username: string, teamId: string): Promise<void> {

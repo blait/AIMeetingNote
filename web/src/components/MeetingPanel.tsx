@@ -1,7 +1,7 @@
 /** Detail panel: transcript, generated note, speaker naming, and schedule edits. */
 import { useEffect, useState } from 'react';
 import { api, ApiError } from '../api';
-import type { MeetingSummary } from '../api';
+import type { MeetingSummary, Session } from '../api';
 import { formatDuration, fromLocalInputValue, kstDateTime, toLocalInputValue } from '../time';
 import { StatusBadge } from './StatusBadge';
 import { Markdown } from './Markdown';
@@ -10,6 +10,8 @@ interface Props {
   meeting: MeetingSummary;
   /** True on a shared calendar, where "who uploaded this" is worth showing. */
   showOwner?: boolean;
+  /** The signed-in user, for deciding who may reassign the team. */
+  session?: Session;
   onChanged: () => void;
   onClose: () => void;
 }
@@ -30,7 +32,7 @@ const TIME_SOURCE_LABEL: Record<string, string> = {
   upload: '업로드 시각 추정',
 };
 
-export function MeetingPanel({ meeting, showOwner, onChanged, onClose }: Props) {
+export function MeetingPanel({ meeting, showOwner, session, onChanged, onClose }: Props) {
   const [tab, setTab] = useState<Tab>('note');
   const [note, setNote] = useState<string>();
   const [transcript, setTranscript] = useState<string>();
@@ -48,6 +50,11 @@ export function MeetingPanel({ meeting, showOwner, onChanged, onClose }: Props) 
   const [titleDraft, setTitleDraft] = useState('');
   const [startDraft, setStartDraft] = useState('');
   const [attendeesDraft, setAttendeesDraft] = useState('');
+  const [teamDraft, setTeamDraft] = useState('');
+
+  // Changing visibility is the uploader's call, or an admin's.
+  const canReassign =
+    !!session && (meeting.ownerEmail === session.email || session.isAdmin);
 
   // Reset every draft when a different meeting is selected.
   useEffect(() => {
@@ -60,7 +67,17 @@ export function MeetingPanel({ meeting, showOwner, onChanged, onClose }: Props) 
     setTitleDraft(meeting.title ?? '');
     setStartDraft(toLocalInputValue(meeting.startUtc));
     setAttendeesDraft((meeting.attendees ?? []).join(', '));
-  }, [meeting.meetingId, meeting.speakerMap, meeting.title, meeting.startUtc, meeting.attendees]);
+    setTeamDraft(
+      meeting.teamId?.startsWith('personal-') ? 'personal' : (meeting.teamId ?? 'personal'),
+    );
+  }, [
+    meeting.meetingId,
+    meeting.speakerMap,
+    meeting.title,
+    meeting.startUtc,
+    meeting.attendees,
+    meeting.teamId,
+  ]);
 
   useEffect(() => {
     if (meeting.status !== 'DONE') return;
@@ -116,6 +133,7 @@ export function MeetingPanel({ meeting, showOwner, onChanged, onClose }: Props) 
           .split(',')
           .map((a) => a.trim())
           .filter(Boolean),
+        ...(canReassign ? { teamId: teamDraft } : {}),
       });
       setEditing(false);
     });
@@ -152,6 +170,21 @@ export function MeetingPanel({ meeting, showOwner, onChanged, onClose }: Props) 
         {showOwner && meeting.ownerEmail ? (
           <div className="meta">올린 사람: {meeting.ownerEmail}</div>
         ) : null}
+        {/* Who can see this note is the kind of thing that must never be guessed. */}
+        {meeting.teamId && (
+          <div className="meta">
+            <span
+              className={`scope ${meeting.teamId.startsWith('personal-') ? 'private' : 'shared'}`}
+              title={
+                meeting.teamId.startsWith('personal-')
+                  ? '나만 볼 수 있습니다'
+                  : `${meeting.teamId} 팀원 모두가 볼 수 있습니다`
+              }
+            >
+              {meeting.teamId.startsWith('personal-') ? '🔒 나만 보기' : `👥 ${meeting.teamId} 팀`}
+            </span>
+          </div>
+        )}
       </header>
 
       {meeting.status === 'FAILED' && meeting.failureReason && (
@@ -181,6 +214,25 @@ export function MeetingPanel({ meeting, showOwner, onChanged, onClose }: Props) 
               placeholder="쉼표로 구분"
             />
           </label>
+          {/* Only the uploader or an admin may change who sees this. */}
+          {canReassign && (
+            <>
+              <label>
+                <span>공유 범위</span>
+                <select value={teamDraft} onChange={(e) => setTeamDraft(e.target.value)}>
+                  <option value="personal">나만 보기 (공유 안 됨)</option>
+                  {(session?.teams ?? []).map((t) => (
+                    <option key={t} value={t}>
+                      {t} 팀 전체
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <p className="cf-hint">
+                팀을 선택하면 그 팀원 모두가 이 회의의 전사문과 노트를 볼 수 있습니다.
+              </p>
+            </>
+          )}
           <div className="cf-actions">
             <button className="primary" disabled={busy} onClick={saveSchedule}>
               저장
