@@ -35,6 +35,7 @@ import {
   inviteUser,
   listTeamGroups,
   listUsers,
+  liveTeams,
   removeFromAdmins,
   removeFromTeam,
   resetTemporaryPassword,
@@ -117,7 +118,7 @@ export const handler = async (event: FunctionUrlEvent): Promise<Reply> => {
   try {
     const caller = await authenticate(event.headers);
 
-    if (method === 'GET' && path === '/session') return sessionRoute(caller);
+    if (method === 'GET' && path === '/session') return await sessionRoute(caller);
     if (method === 'POST' && path === '/password') return await changePasswordRoute(caller, event);
     if (method === 'GET' && path === '/meetings') return await listRoute(caller, query);
     if (method === 'POST' && path === '/uploads') return await createUpload(caller, event);
@@ -219,7 +220,9 @@ async function requireOwnedMeeting(caller: Caller, meetingId: string): Promise<M
   if (!meeting) throw new NotFound('Meeting not found');
   // Fall back to owner for records written before meetings had teams.
   const teamId = meeting.teamId ?? `personal-${meeting.owner}`;
-  if (!caller.teams.includes(teamId)) throw new NotFound('Meeting not found');
+  // Must agree with the list query, which also uses live groups: a row the user
+  // can see must not 404 when opened.
+  if (!(await liveTeams(caller)).includes(teamId)) throw new NotFound('Meeting not found');
   return meeting;
 }
 
@@ -244,11 +247,14 @@ async function changePasswordRoute(caller: Caller, event: FunctionUrlEvent): Pro
 }
 
 /** What the SPA needs to render itself: identity, teams, and admin status. */
-function sessionRoute(caller: Caller): Reply {
+async function sessionRoute(caller: Caller): Promise<Reply> {
+  // Read groups live: a team added after sign-in is missing from the token, and
+  // the user would otherwise have to log out to see it.
+  const current = await liveTeams(caller);
   return json(200, {
     sub: caller.sub,
     email: caller.email,
-    teams: caller.teams.filter((t) => !t.startsWith('personal-')),
+    teams: current.filter((t) => !t.startsWith('personal-')),
     primaryTeam: caller.primaryTeam,
     isPersonal: caller.primaryTeam.startsWith('personal-'),
     isAdmin: caller.isAdmin,
@@ -273,8 +279,10 @@ async function listRoute(
   const from = query.from ? parseInstant(query.from, 'from') : new Date(now - 60 * dayMs).toISOString();
   const to = query.to ? parseInstant(query.to, 'to') : new Date(now + 60 * dayMs).toISOString();
 
-  // Every team the caller belongs to, merged — this is what makes the calendar shared.
-  return json(200, { meetings: await listMeetingsForTeams(caller.teams, from, to) });
+  // Live groups, not the token's snapshot. Otherwise a meeting moved to a team the
+  // user joined after signing in would vanish from their own list — the same
+  // disappearing-data failure as a mismatched index key.
+  return json(200, { meetings: await listMeetingsForTeams(await liveTeams(caller), from, to) });
 }
 
 /**
@@ -443,7 +451,11 @@ async function patchRoute(
     // `personal` is the UI's word for the caller's own private team.
     const resolved = target === 'personal' ? personalTeam(caller.sub) : target;
 
-    if (!caller.teams.includes(resolved)) {
+    // Checked against live groups, not the token: the UI offers teams from the
+    // live list, so validating against a stale token would reject a team the user
+    // was just shown.
+    const allowed = await liveTeams(caller);
+    if (!allowed.includes(resolved)) {
       throw new BadRequest('본인이 속한 팀으로만 옮길 수 있습니다');
     }
 

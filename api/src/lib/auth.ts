@@ -43,7 +43,15 @@ export interface Caller {
   /** Cognito `sub` — the stable per-user identifier. */
   sub: string;
   email?: string;
-  /** Teams the caller may read, most-specific first. Never empty. */
+  /**
+   * Teams the caller may read. Never empty.
+   *
+   * Read from the token's `cognito:groups` claim, which is a snapshot from when
+   * the token was issued: a team added since then is absent until the token is
+   * refreshed. That is fine for authorising a read — a stale token can only ever
+   * grant *less* — but it is wrong for listing the teams a user could pick from,
+   * so `liveTeams()` re-reads the source for that.
+   */
   teams: string[];
   /** Where new meetings land. */
   primaryTeam: string;
@@ -104,3 +112,4 @@ export async function authenticate(
 export function requireAdmin(caller: Caller): void {
   if (!caller.isAdmin) throw new Forbidden('Administrator access required');
 }
+

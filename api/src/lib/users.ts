@@ -23,7 +23,7 @@ import {
   UsernameExistsException,
 } from '@aws-sdk/client-cognito-identity-provider';
 import { randomBytes } from 'node:crypto';
-import { ADMIN_GROUP, TEAM_GROUP_PREFIX } from './auth';
+import { ADMIN_GROUP, personalTeam, TEAM_GROUP_PREFIX } from './auth';
 
 const cognito = new CognitoIdentityProviderClient({});
 const USER_POOL_ID = process.env.USER_POOL_ID!;
@@ -82,6 +82,43 @@ async function groupsOf(username: string): Promise<{ teams: string[]; isAdmin: b
       .sort(),
     isAdmin: names.includes(ADMIN_GROUP),
   };
+}
+
+/**
+ * A caller's teams as Cognito holds them right now, not as their token remembers
+ * them.
+ *
+ * Group membership is baked into the ID token at sign-in, so a user added to a
+ * team keeps seeing the old list until they log out and back in — not something
+ * they should have to know. This is used where the answer is shown to the user;
+ * authorisation still relies on the token claim, which can only ever grant less.
+ */
+const LIVE_TEAMS_TTL_MS = 30_000;
+const liveTeamsCache = new Map<string, { teams: string[]; atMs: number }>();
+
+export async function liveTeams(caller: {
+  sub: string;
+  email?: string;
+  teams: string[];
+}): Promise<string[]> {
+  // Cached briefly: the meetings list polls every few seconds while a recording
+  // is processing, and each call would otherwise hit Cognito. Thirty seconds is
+  // short enough that a team change is picked up while the user is still looking
+  // at the screen.
+  const cached = liveTeamsCache.get(caller.sub);
+  if (cached && Date.now() - cached.atMs < LIVE_TEAMS_TTL_MS) return cached.teams;
+
+  try {
+    const { teams } = await groupsOf(caller.email ?? caller.sub);
+    // The personal team is implicit and never a Cognito group.
+    const all = [...teams, personalTeam(caller.sub)];
+    liveTeamsCache.set(caller.sub, { teams: all, atMs: Date.now() });
+    return all;
+  } catch (err) {
+    // A lookup failure must not break the session; the token's view still works.
+    console.warn(`Could not read live groups: ${(err as Error).message}`);
+    return caller.teams;
+  }
 }
 
 export async function listUsers(): Promise<ManagedUser[]> {
