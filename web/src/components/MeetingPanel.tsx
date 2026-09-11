@@ -51,6 +51,7 @@ export function MeetingPanel({ meeting, showOwner, session, onChanged, onClose }
   const [startDraft, setStartDraft] = useState('');
   const [attendeesDraft, setAttendeesDraft] = useState('');
   const [teamDraft, setTeamDraft] = useState('');
+  const [pickingScope, setPickingScope] = useState(false);
 
   // Changing visibility is the uploader's call, or an admin's.
   const canReassign =
@@ -63,6 +64,7 @@ export function MeetingPanel({ meeting, showOwner, session, onChanged, onClose }
     setError(undefined);
     setEditing(false);
     setEditingNote(false);
+    setPickingScope(false);
     setSpeakerDraft(meeting.speakerMap ?? {});
     setTitleDraft(meeting.title ?? '');
     setStartDraft(toLocalInputValue(meeting.startUtc));
@@ -133,7 +135,6 @@ export function MeetingPanel({ meeting, showOwner, session, onChanged, onClose }
           .split(',')
           .map((a) => a.trim())
           .filter(Boolean),
-        ...(canReassign ? { teamId: teamDraft } : {}),
       });
       setEditing(false);
     });
@@ -170,9 +171,11 @@ export function MeetingPanel({ meeting, showOwner, session, onChanged, onClose }
         {showOwner && meeting.ownerEmail ? (
           <div className="meta">올린 사람: {meeting.ownerEmail}</div>
         ) : null}
-        {/* Who can see this note is the kind of thing that must never be guessed. */}
+        {/* Who can see this note is the kind of thing that must never be guessed,
+            and changing it belongs right here rather than inside a form labelled
+            "일정" where nobody would look for it. */}
         {meeting.teamId && (
-          <div className="meta">
+          <div className="meta scope-row">
             <span
               className={`scope ${meeting.teamId.startsWith('personal-') ? 'private' : 'shared'}`}
               title={
@@ -183,6 +186,42 @@ export function MeetingPanel({ meeting, showOwner, session, onChanged, onClose }
             >
               {meeting.teamId.startsWith('personal-') ? '🔒 나만 보기' : `👥 ${meeting.teamId} 팀`}
             </span>
+
+            {canReassign && !pickingScope && (
+              <button className="ghost small" onClick={() => setPickingScope(true)}>
+                공유 범위 변경
+              </button>
+            )}
+
+            {canReassign && pickingScope && (
+              <span className="scope-pick">
+                <select
+                  value={teamDraft}
+                  disabled={busy}
+                  autoFocus
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setTeamDraft(next);
+                    // Applied immediately: a lone dropdown with a separate save
+                    // button invites leaving the change unsaved.
+                    void run(async () => {
+                      await api.update(meeting.meetingId, { teamId: next });
+                      setPickingScope(false);
+                    });
+                  }}
+                >
+                  <option value="personal">🔒 나만 보기</option>
+                  {(session?.teams ?? []).map((t) => (
+                    <option key={t} value={t}>
+                      👥 {t} 팀 전체
+                    </option>
+                  ))}
+                </select>
+                <button className="ghost small" disabled={busy} onClick={() => setPickingScope(false)}>
+                  취소
+                </button>
+              </span>
+            )}
           </div>
         )}
       </header>
@@ -214,25 +253,6 @@ export function MeetingPanel({ meeting, showOwner, session, onChanged, onClose }
               placeholder="쉼표로 구분"
             />
           </label>
-          {/* Only the uploader or an admin may change who sees this. */}
-          {canReassign && (
-            <>
-              <label>
-                <span>공유 범위</span>
-                <select value={teamDraft} onChange={(e) => setTeamDraft(e.target.value)}>
-                  <option value="personal">나만 보기 (공유 안 됨)</option>
-                  {(session?.teams ?? []).map((t) => (
-                    <option key={t} value={t}>
-                      {t} 팀 전체
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <p className="cf-hint">
-                팀을 선택하면 그 팀원 모두가 이 회의의 전사문과 노트를 볼 수 있습니다.
-              </p>
-            </>
-          )}
           <div className="cf-actions">
             <button className="primary" disabled={busy} onClick={saveSchedule}>
               저장

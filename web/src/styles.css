@@ -803,3 +803,8 @@ button.back { margin-bottom: 8px; padding-left: 4px; }
 /* Private is the exception in a team calendar, so it reads as a warning colour. */
 .scope.private { color: var(--working); background: rgba(217, 161, 58, 0.12); border: 1px solid rgba(217, 161, 58, 0.4); }
 .mi-lock { font-size: 11px; }
+
+/* The scope control sits with the badge it changes. */
+.scope-row { gap: 8px; }
+.scope-pick { display: inline-flex; align-items: center; gap: 6px; }
+.scope-pick select { font-size: 12px; padding: 3px 8px; }
