@@ -222,22 +222,24 @@ export function AdminPanel({ currentEmail, onClose, onChanged }: Props) {
                     </span>
                   ))
                 )}
-                <select
+                {/* A dropdown was here, but it rendered empty for anyone already
+                    in every team — indistinguishable from broken. A prompt also
+                    allows creating a team, which the dropdown could never do. */}
+                <button
+                  className="ghost small"
                   disabled={busy}
-                  value=""
-                  onChange={(e) => {
-                    if (e.target.value) void run(() => api.setUserTeam(u.username, e.target.value));
+                  onClick={() => {
+                    const available = teams.filter((t) => !u.teams.includes(t));
+                    const hint = available.length
+                      ? `기존 팀: ${available.join(', ')}`
+                      : '기존 팀에 모두 속해 있습니다. 새 팀 이름을 입력하면 생성됩니다.';
+                    const name = window.prompt(`추가할 팀 이름\n\n${hint}`, '');
+                    if (!name?.trim()) return;
+                    void run(() => api.setUserTeam(u.username, name.trim().toLowerCase()));
                   }}
                 >
-                  <option value="">＋ 팀 추가</option>
-                  {teams
-                    .filter((t) => !u.teams.includes(t))
-                    .map((t) => (
-                      <option key={t} value={t}>
-                        {t}
-                      </option>
-                    ))}
-                </select>
+                  ＋ 팀 추가
+                </button>
               </div>
 
               <div className="ur-actions">

@@ -50,8 +50,17 @@ export function MeetingPanel({ meeting, showOwner, session, onChanged, onClose }
   const [titleDraft, setTitleDraft] = useState('');
   const [startDraft, setStartDraft] = useState('');
   const [attendeesDraft, setAttendeesDraft] = useState('');
-  const [teamDraft, setTeamDraft] = useState('');
+  const [teamDraft, setTeamDraft] = useState<string[]>([]);
   const [pickingScope, setPickingScope] = useState(false);
+
+  // Every team the meeting reaches, tolerating records written before `teams`.
+  const allTeams = meeting.teams?.length
+    ? meeting.teams
+    : meeting.teamId
+      ? [meeting.teamId]
+      : [];
+  const isPrivate = allTeams.some((t) => t.startsWith('personal-'));
+  const sharedTeams = allTeams.filter((t) => !t.startsWith('personal-'));
 
   // Changing visibility is the uploader's call, or an admin's.
   const canReassign =
@@ -69,9 +78,8 @@ export function MeetingPanel({ meeting, showOwner, session, onChanged, onClose }
     setTitleDraft(meeting.title ?? '');
     setStartDraft(toLocalInputValue(meeting.startUtc));
     setAttendeesDraft((meeting.attendees ?? []).join(', '));
-    setTeamDraft(
-      meeting.teamId?.startsWith('personal-') ? 'personal' : (meeting.teamId ?? 'personal'),
-    );
+    // An empty draft means private, which is why it is not seeded with 'personal'.
+    setTeamDraft(sharedTeams);
   }, [
     meeting.meetingId,
     meeting.speakerMap,
@@ -79,6 +87,7 @@ export function MeetingPanel({ meeting, showOwner, session, onChanged, onClose }
     meeting.startUtc,
     meeting.attendees,
     meeting.teamId,
+    meeting.teams,
   ]);
 
   useEffect(() => {
@@ -174,18 +183,19 @@ export function MeetingPanel({ meeting, showOwner, session, onChanged, onClose }
         {/* Who can see this note is the kind of thing that must never be guessed,
             and changing it belongs right here rather than inside a form labelled
             "일정" where nobody would look for it. */}
-        {meeting.teamId && (
+        {allTeams.length > 0 && (
           <div className="meta scope-row">
-            <span
-              className={`scope ${meeting.teamId.startsWith('personal-') ? 'private' : 'shared'}`}
-              title={
-                meeting.teamId.startsWith('personal-')
-                  ? '나만 볼 수 있습니다'
-                  : `${meeting.teamId} 팀원 모두가 볼 수 있습니다`
-              }
-            >
-              {meeting.teamId.startsWith('personal-') ? '🔒 나만 보기' : `👥 ${meeting.teamId} 팀`}
-            </span>
+            {isPrivate ? (
+              <span className="scope private" title="나만 볼 수 있습니다">
+                🔒 나만 보기
+              </span>
+            ) : (
+              sharedTeams.map((t) => (
+                <span key={t} className="scope shared" title={`${t} 팀원 모두가 볼 수 있습니다`}>
+                  👥 {t}
+                </span>
+              ))
+            )}
 
             {canReassign && !pickingScope && (
               <button className="ghost small" onClick={() => setPickingScope(true)}>
@@ -194,33 +204,56 @@ export function MeetingPanel({ meeting, showOwner, session, onChanged, onClose }
             )}
 
             {canReassign && pickingScope && (
-              <span className="scope-pick">
-                <select
-                  value={teamDraft}
-                  disabled={busy}
-                  autoFocus
-                  onChange={(e) => {
-                    const next = e.target.value;
-                    setTeamDraft(next);
-                    // Applied immediately: a lone dropdown with a separate save
-                    // button invites leaving the change unsaved.
-                    void run(async () => {
-                      await api.update(meeting.meetingId, { teamId: next });
-                      setPickingScope(false);
-                    });
-                  }}
-                >
-                  <option value="personal">🔒 나만 보기</option>
-                  {(session?.teams ?? []).map((t) => (
-                    <option key={t} value={t}>
-                      👥 {t} 팀 전체
-                    </option>
-                  ))}
-                </select>
-                <button className="ghost small" disabled={busy} onClick={() => setPickingScope(false)}>
-                  취소
-                </button>
-              </span>
+              <div className="scope-pick">
+                <p className="muted small">
+                  공유할 팀을 고르세요. 여러 팀을 선택하면 모두의 캘린더에 나타납니다.
+                </p>
+                {(session?.teams ?? []).map((t) => (
+                  <label key={t}>
+                    <input
+                      type="checkbox"
+                      checked={teamDraft.includes(t)}
+                      disabled={busy}
+                      onChange={(e) =>
+                        setTeamDraft((prev) =>
+                          e.target.checked ? [...prev, t] : prev.filter((x) => x !== t),
+                        )
+                      }
+                    />
+                    <span>👥 {t} 팀 전체</span>
+                  </label>
+                ))}
+                <label className="scope-private-option">
+                  <input
+                    type="radio"
+                    name="scope-private"
+                    checked={teamDraft.length === 0}
+                    disabled={busy}
+                    // Clearing every team means private; the two cannot combine.
+                    onChange={() => setTeamDraft([])}
+                  />
+                  <span>🔒 나만 보기 (공유 안 함)</span>
+                </label>
+                <div className="cf-actions">
+                  <button
+                    className="primary small"
+                    disabled={busy}
+                    onClick={() =>
+                      void run(async () => {
+                        await api.update(meeting.meetingId, {
+                          teams: teamDraft.length > 0 ? teamDraft : ['personal'],
+                        });
+                        setPickingScope(false);
+                      })
+                    }
+                  >
+                    적용
+                  </button>
+                  <button className="ghost small" disabled={busy} onClick={() => setPickingScope(false)}>
+                    취소
+                  </button>
+                </div>
+              </div>
             )}
           </div>
         )}

@@ -45,8 +45,10 @@ export interface ManagedUser {
 export interface MeetingSummary {
   meetingId: string;
   status: MeetingStatus;
-  /** Which team's calendar this sits on. */
+  /** The meeting's primary team. */
   teamId?: string;
+  /** Every team the meeting is visible to, including the primary. */
+  teams?: string[];
   /** Who uploaded it — display only; visibility follows the team. */
   ownerEmail?: string;
   /** Generated from the note once transcription finishes. */
@@ -183,6 +185,8 @@ export const api = {
       notes?: string;
       /** A team the caller belongs to, or 'personal' for their private team. */
       teamId?: string;
+      /** Full replacement set; the first entry becomes the primary team. */
+      teams?: string[];
     },
   ): Promise<void> {
     await request(`/meetings/${encodeURIComponent(meetingId)}`, { method: 'PATCH', body: patch });

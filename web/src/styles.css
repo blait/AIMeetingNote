@@ -808,3 +808,26 @@ button.back { margin-bottom: 8px; padding-left: 4px; }
 .scope-row { gap: 8px; }
 .scope-pick { display: inline-flex; align-items: center; gap: 6px; }
 .scope-pick select { font-size: 12px; padding: 3px 8px; }
+
+/* ---- multi-team scope picker ---- */
+.scope-row { flex-wrap: wrap; }
+.scope-pick {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  width: 100%;
+  padding: 12px 14px;
+  margin-top: 6px;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius);
+}
+.scope-pick p { margin: 0 0 2px; }
+.scope-pick label { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
+.scope-pick label input { flex: 0 0 auto; }
+/* Private is mutually exclusive with sharing, so it is set apart. */
+.scope-pick .scope-private-option {
+  padding-top: 8px;
+  margin-top: 2px;
+  border-top: 1px solid var(--border);
+}

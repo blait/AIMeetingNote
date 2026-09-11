@@ -41,8 +41,18 @@ export interface MeetingItem {
   gsi1pk: string;
   gsi1sk: string;
   meetingId: string;
-  /** Which team's calendar this appears on. */
+  /**
+   * The meeting's primary team — where it was created and what the UI shows as
+   * its home. Kept alongside `teams` because every existing record has it and
+   * the calendar index needs one canonical partition for the meeting itself.
+   */
   teamId: string;
+  /**
+   * Every team the meeting is visible to, including the primary. A meeting can
+   * belong to more than one team: the same review often matters to two groups,
+   * and duplicating it would split the notes.
+   */
+  teams?: string[];
   /** The `sub` of whoever uploaded it, for display only. */
   owner: string;
   ownerEmail?: string;
@@ -81,12 +91,30 @@ export interface MeetingItem {
 
 export const keys = {
   meeting: (meetingId: string) => ({ pk: `MEETING#${meetingId}`, sk: 'META' as const }),
+  /**
+   * A pointer that makes a meeting appear in another team's calendar.
+   *
+   * Sharing is modelled as one small item per extra team rather than by copying
+   * the meeting, so there is still exactly one record to edit and no way for two
+   * copies to drift apart.
+   */
+  share: (meetingId: string, teamId: string) => ({
+    pk: `MEETING#${meetingId}`,
+    sk: `SHARE#${teamId}`,
+  }),
   /** Meetings for a team, sorted by start time — the calendar's range query. */
   gsi1: (teamId: string, startUtc: string) => ({
     gsi1pk: `TEAM#${teamId}`,
     gsi1sk: `START#${startUtc}`,
   }),
 };
+
+/** All teams a meeting is visible to, tolerating records written before `teams`. */
+export function teamsOfMeeting(meeting: MeetingItem): string[] {
+  const primary = meeting.teamId ?? `personal-${meeting.owner}`;
+  const all = meeting.teams?.length ? meeting.teams : [primary];
+  return [...new Set([primary, ...all])];
+}
 
 export async function getMeeting(meetingId: string): Promise<MeetingItem | undefined> {
   const res = await doc.send(new GetCommand({ TableName: TABLE, Key: keys.meeting(meetingId) }));
@@ -151,12 +179,17 @@ export async function updateMeeting(
   );
 }
 
-/** One team's meetings within a UTC range, earliest first. */
-async function listTeamMeetings(
+/**
+ * One team's calendar rows within a UTC range.
+ *
+ * Returns meetings owned by the team plus share pointers from other teams; the
+ * caller resolves the pointers.
+ */
+async function listTeamRows(
   teamId: string,
   fromUtc: string,
   toUtc: string,
-): Promise<MeetingItem[]> {
+): Promise<Array<MeetingItem | { sk: string; meetingId: string }>> {
   const res = await doc.send(
     new QueryCommand({
       TableName: TABLE,
@@ -170,7 +203,7 @@ async function listTeamMeetings(
       ScanIndexForward: true,
     }),
   );
-  return (res.Items ?? []) as MeetingItem[];
+  return (res.Items ?? []) as Array<MeetingItem | { sk: string; meetingId: string }>;
 }
 
 /**
@@ -184,10 +217,127 @@ export async function listMeetingsForTeams(
   fromUtc: string,
   toUtc: string,
 ): Promise<MeetingItem[]> {
-  const perTeam = await Promise.all(
-    teamIds.map((teamId) => listTeamMeetings(teamId, fromUtc, toUtc)),
+  const perTeam = await Promise.all(teamIds.map((t) => listTeamRows(t, fromUtc, toUtc)));
+
+  const meetings = new Map<string, MeetingItem>();
+  const pointerIds = new Set<string>();
+
+  for (const row of perTeam.flat()) {
+    if (row.sk === 'META') {
+      meetings.set((row as MeetingItem).meetingId, row as MeetingItem);
+    } else {
+      pointerIds.add(row.meetingId);
+    }
+  }
+
+  // Fetch only pointers whose meeting was not already returned directly.
+  const missing = [...pointerIds].filter((id) => !meetings.has(id));
+  if (missing.length > 0) {
+    const fetched = await Promise.all(missing.map((id) => getMeeting(id)));
+    for (const m of fetched) {
+      if (m) meetings.set(m.meetingId, m);
+    }
+  }
+
+  return [...meetings.values()].sort((a, b) => a.startUtc.localeCompare(b.startUtc));
+}
+
+/**
+ * Rewrites which teams a meeting is shared with.
+ *
+ * The primary team lives on the meeting itself; every other team gets a pointer
+ * item. Pointers for removed teams are deleted, so revoking access is immediate.
+ */
+export async function setMeetingTeams(
+  meeting: MeetingItem,
+  teams: string[],
+): Promise<string[]> {
+  const unique = [...new Set(teams)].filter(Boolean);
+  if (unique.length === 0) throw new Error('A meeting must belong to at least one team');
+
+  // The first entry stays the primary, so the meeting keeps one canonical home.
+  const primary = unique[0]!;
+  const existing = await doc.send(
+    new QueryCommand({
+      TableName: TABLE,
+      KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+      ExpressionAttributeValues: { ':p': `MEETING#${meeting.meetingId}`, ':s': 'SHARE#' },
+    }),
   );
-  return perTeam.flat().sort((a, b) => a.startUtc.localeCompare(b.startUtc));
+
+  const had = new Set(
+    ((existing.Items ?? []) as Array<{ sk: string }>).map((i) => i.sk.slice('SHARE#'.length)),
+  );
+  const want = new Set(unique.slice(1));
+
+  for (const teamId of want) {
+    if (had.has(teamId)) continue;
+    await doc.send(
+      new PutCommand({
+        TableName: TABLE,
+        Item: {
+          ...keys.share(meeting.meetingId, teamId),
+          ...keys.gsi1(teamId, meeting.startUtc),
+          meetingId: meeting.meetingId,
+          updatedAt: new Date().toISOString(),
+        },
+      }),
+    );
+  }
+  for (const teamId of had) {
+    if (!want.has(teamId)) {
+      await doc.send(
+        new DeleteCommand({ TableName: TABLE, Key: keys.share(meeting.meetingId, teamId) }),
+      );
+    }
+  }
+
+  await updateMeeting(meeting.meetingId, {
+    teamId: primary,
+    teams: unique,
+    ...keys.gsi1(primary, meeting.startUtc),
+  });
+
+  return unique;
+}
+
+/** Share pointers must follow the meeting when its start time changes. */
+export async function reindexShares(meeting: MeetingItem, startUtc: string): Promise<void> {
+  const res = await doc.send(
+    new QueryCommand({
+      TableName: TABLE,
+      KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+      ExpressionAttributeValues: { ':p': `MEETING#${meeting.meetingId}`, ':s': 'SHARE#' },
+    }),
+  );
+  for (const item of (res.Items ?? []) as Array<{ sk: string }>) {
+    const teamId = item.sk.slice('SHARE#'.length);
+    await doc.send(
+      new PutCommand({
+        TableName: TABLE,
+        Item: {
+          ...keys.share(meeting.meetingId, teamId),
+          ...keys.gsi1(teamId, startUtc),
+          meetingId: meeting.meetingId,
+          updatedAt: new Date().toISOString(),
+        },
+      }),
+    );
+  }
+}
+
+/** Removes a meeting's share pointers, used when the meeting itself is deleted. */
+export async function deleteShares(meetingId: string): Promise<void> {
+  const res = await doc.send(
+    new QueryCommand({
+      TableName: TABLE,
+      KeyConditionExpression: 'pk = :p AND begins_with(sk, :s)',
+      ExpressionAttributeValues: { ':p': `MEETING#${meetingId}`, ':s': 'SHARE#' },
+    }),
+  );
+  for (const item of (res.Items ?? []) as Array<{ sk: string }>) {
+    await doc.send(new DeleteCommand({ TableName: TABLE, Key: { pk: `MEETING#${meetingId}`, sk: item.sk } }));
+  }
 }
 
 /** Every meeting for a team — used by the reaper. */
@@ -201,7 +351,8 @@ export async function listAllMeetings(teamId: string): Promise<MeetingItem[]> {
       ScanIndexForward: false,
     }),
   );
-  return (res.Items ?? []) as MeetingItem[];
+  // Share pointers share the index; only real meetings have work to reconcile.
+  return ((res.Items ?? []) as MeetingItem[]).filter((i) => i.sk === 'META');
 }
 
 /**

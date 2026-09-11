@@ -16,11 +16,15 @@ import { authenticate, Forbidden, personalTeam, requireAdmin, Unauthorized } fro
 import type { Caller } from '../lib/auth';
 import {
   deleteMeeting,
+  deleteShares,
   getMeeting,
   keys,
   listMeetingsForTeams,
   putMeeting,
   registerTeam,
+  reindexShares,
+  setMeetingTeams,
+  teamsOfMeeting,
   updateMeeting,
 } from '../lib/ddb';
 import type { MeetingItem, TimeSource } from '../lib/ddb';
@@ -218,11 +222,13 @@ export const handler = async (event: FunctionUrlEvent): Promise<Reply> => {
 async function requireOwnedMeeting(caller: Caller, meetingId: string): Promise<MeetingItem> {
   const meeting = await getMeeting(meetingId);
   if (!meeting) throw new NotFound('Meeting not found');
-  // Fall back to owner for records written before meetings had teams.
-  const teamId = meeting.teamId ?? `personal-${meeting.owner}`;
+  // Visible through any of the meeting's teams, not just its primary one.
+  const mine = new Set(await liveTeams(caller));
   // Must agree with the list query, which also uses live groups: a row the user
   // can see must not 404 when opened.
-  if (!(await liveTeams(caller)).includes(teamId)) throw new NotFound('Meeting not found');
+  if (!teamsOfMeeting(meeting).some((t) => mine.has(t))) {
+    throw new NotFound('Meeting not found');
+  }
   return meeting;
 }
 
@@ -340,6 +346,7 @@ async function createUpload(caller: Caller, event: FunctionUrlEvent): Promise<Re
     ...keys.gsi1(caller.primaryTeam, startUtc),
     meetingId,
     teamId: caller.primaryTeam,
+    teams: [caller.primaryTeam],
     owner: caller.sub,
     ownerEmail: caller.email,
     status: 'PENDING_UPLOAD',
@@ -428,7 +435,10 @@ async function patchRoute(
     durationSec?: number;
     attendees?: string[];
     notes?: string;
+    /** A team the caller belongs to, or 'personal' for their private team. */
     teamId?: string;
+    /** Full replacement set; the first entry becomes the primary team. */
+    teams?: string[];
   }>(event);
 
   const patch: Partial<MeetingItem> = {};
@@ -441,30 +451,39 @@ async function patchRoute(
    * The destination must be a team the caller belongs to, or they could hand a
    * meeting to a team they cannot see and lose it.
    */
-  if (body.teamId !== undefined) {
+  let newTeams: string[] | undefined;
+  if (body.teams !== undefined || body.teamId !== undefined) {
     const isOwner = meeting.owner === caller.sub;
     if (!isOwner && !caller.isAdmin) {
-      throw new Forbidden('회의를 올린 사람 또는 관리자만 팀을 바꿀 수 있습니다');
+      throw new Forbidden('회의를 올린 사람 또는 관리자만 공유 범위를 바꿀 수 있습니다');
     }
 
-    const target = body.teamId.trim().toLowerCase();
     // `personal` is the UI's word for the caller's own private team.
-    const resolved = target === 'personal' ? personalTeam(caller.sub) : target;
+    const requested = body.teams ?? [body.teamId!];
+    const resolved = requested
+      .map((t) => t.trim().toLowerCase())
+      .filter(Boolean)
+      .map((t) => (t === 'personal' ? personalTeam(caller.sub) : t));
+
+    if (resolved.length === 0) throw new BadRequest('공유 범위를 하나 이상 선택해 주세요');
 
     // Checked against live groups, not the token: the UI offers teams from the
     // live list, so validating against a stale token would reject a team the user
     // was just shown.
-    const allowed = await liveTeams(caller);
-    if (!allowed.includes(resolved)) {
-      throw new BadRequest('본인이 속한 팀으로만 옮길 수 있습니다');
+    const allowed = new Set(await liveTeams(caller));
+    const forbidden = resolved.filter((t) => !allowed.has(t));
+    if (forbidden.length > 0) {
+      throw new BadRequest(`본인이 속한 팀으로만 공유할 수 있습니다: ${forbidden.join(', ')}`);
     }
 
-    patch.teamId = resolved;
-    // The calendar index is keyed by team, so moving teams re-keys the entry.
-    Object.assign(
-      patch,
-      keys.gsi1(resolved, body.startUtc ? parseInstant(body.startUtc, 'startUtc') : meeting.startUtc),
-    );
+    // A private team cannot be combined with shared ones: it would say both
+    // "only me" and "the whole team".
+    const personal = resolved.filter((t) => t.startsWith('personal-'));
+    if (personal.length > 0 && resolved.length > 1) {
+      throw new BadRequest('"나만 보기"는 다른 팀과 함께 선택할 수 없습니다');
+    }
+
+    newTeams = [...new Set(resolved)];
   }
 
   if (body.title !== undefined) {
@@ -480,10 +499,10 @@ async function patchRoute(
     patch.timeSource = 'user';
     const duration = body.durationSec ?? meeting.durationSec;
     if (duration) patch.endUtc = new Date(Date.parse(startUtc) + duration * 1000).toISOString();
-    // Moving the meeting moves its position in the calendar index. Use the
-    // team being set in this same request when there is one, so the two edits
-    // do not fight over the key.
-    Object.assign(patch, keys.gsi1(patch.teamId ?? meeting.teamId ?? `personal-${meeting.owner}`, startUtc));
+    // Moving the meeting moves its position in the calendar index. Use the team
+    // being set in this same request when there is one, so the two edits do not
+    // fight over the key.
+    Object.assign(patch, keys.gsi1(newTeams?.[0] ?? meeting.teamId ?? `personal-${meeting.owner}`, startUtc));
   }
 
   if (body.durationSec !== undefined) {
@@ -500,10 +519,19 @@ async function patchRoute(
 
   if (body.notes !== undefined) patch.notes = body.notes.slice(0, 4000) || undefined;
 
-  if (Object.keys(patch).length === 0) throw new BadRequest('Nothing to update');
+  if (Object.keys(patch).length === 0 && !newTeams) throw new BadRequest('Nothing to update');
 
-  await updateMeeting(meeting.meetingId, patch);
-  return json(200, { message: 'Updated', ...patch });
+  if (Object.keys(patch).length > 0) await updateMeeting(meeting.meetingId, patch);
+
+  // Share pointers are written after the meeting, so they index the settled time.
+  if (newTeams) {
+    await setMeetingTeams({ ...meeting, ...patch }, newTeams);
+  } else if (patch.startUtc) {
+    // Pointers carry the start time in their index key, so they must follow it.
+    await reindexShares(meeting, patch.startUtc);
+  }
+
+  return json(200, { message: 'Updated', ...patch, ...(newTeams ? { teams: newTeams } : {}) });
 }
 
 /**
@@ -511,6 +539,9 @@ async function patchRoute(
  * rather than deleted here, so a mistaken click stays recoverable.
  */
 async function deleteRoute(meeting: MeetingItem): Promise<Reply> {
+  // Pointers first: a leftover pointer would show an empty row in another
+  // team's calendar.
+  await deleteShares(meeting.meetingId);
   await deleteMeeting(meeting.meetingId);
   return json(200, { message: 'Deleted', meetingId: meeting.meetingId });
 }
