@@ -20,6 +20,40 @@ const VIEW_LABELS: Record<ViewMode, string> = { day: '일', week: '주', month: 
 /** How far back the list reaches. Wide enough that "recent" is always populated. */
 const LIST_WINDOW_DAYS = 180;
 
+/**
+ * Merges a freshly fetched list into the previous one, keeping object identity for
+ * rows whose contents are unchanged.
+ *
+ * The list is polled every few seconds while a recording is processing. A new array of
+ * new objects makes React re-render every consumer, including the note panel someone
+ * is reading — it flickered on each poll. Comparing by value and handing back the old
+ * object where nothing moved means only the row that actually changed re-renders.
+ *
+ * Returns the previous array itself when no row changed, so even the list stops
+ * re-rendering between polls.
+ */
+function reconcileList(
+  prev: MeetingSummary[],
+  next: MeetingSummary[],
+): MeetingSummary[] {
+  const before = new Map(prev.map((m) => [m.meetingId, m]));
+  let changed = prev.length !== next.length;
+
+  const merged = next.map((incoming) => {
+    const existing = before.get(incoming.meetingId);
+    // JSON comparison rather than a field list: the summary shape grows over time and
+    // a forgotten field would silently stop the UI from updating, which is a worse
+    // failure than an occasional redundant re-render.
+    if (existing && JSON.stringify(existing) === JSON.stringify(incoming)) {
+      return existing;
+    }
+    changed = true;
+    return incoming;
+  });
+
+  return changed ? merged : prev;
+}
+
 export function App({ config }: { config: AppConfig }) {
   const auth = useAuth();
 
@@ -69,7 +103,14 @@ export function App({ config }: { config: AppConfig }) {
         // A little into the future, so a meeting timed later today still shows.
         new Date(now + 7 * dayMs).toISOString(),
       );
-      setMeetings(list);
+      // Reuse the previous objects for meetings that did not change.
+      //
+      // While a recording is being transcribed the list is polled every few seconds,
+      // and replacing the whole array made React re-render the open note each time —
+      // the panel visibly flickered while someone was trying to read it. Keeping the
+      // identical object for unchanged rows means only the meeting actually being
+      // processed re-renders.
+      setMeetings((prev) => reconcileList(prev, list));
       setError(undefined);
     } catch (err) {
       setError((err as Error).message);
@@ -106,6 +147,8 @@ export function App({ config }: { config: AppConfig }) {
     if (selectedId || sorted.length === 0) return;
     setSelectedId(sorted[0]!.meetingId);
   }, [sorted, selectedId]);
+
+  const clearSelection = useCallback(() => setSelectedId(undefined), []);
 
   const selected = useMemo(
     () => meetings.find((m) => m.meetingId === selectedId),
@@ -341,7 +384,9 @@ export function App({ config }: { config: AppConfig }) {
               showOwner={!session?.isPersonal}
               session={session}
               onChanged={refresh}
-              onClose={() => setSelectedId(undefined)}
+              // Stable across renders, so polling cannot re-render the panel through
+              // a fresh closure on every pass.
+              onClose={clearSelection}
             />
           ) : loading ? (
             <div className="empty">불러오는 중…</div>

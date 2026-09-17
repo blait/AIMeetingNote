@@ -151,12 +151,54 @@ if [[ -n "$OWNING_TEAM" && "$OWNING_TEAM" != personal-* ]]; then
     --username "$PROBE_EMAIL" --group-name "team-$OWNING_TEAM"
   # A fresh token is required: group membership is a token claim.
   SHARED_TOKEN=$(probe_token)
+  # Read-only. This check grants the probe real access to a real meeting, so it
+  # must never exercise a destructive route: an earlier version of this script
+  # left the probe token holding the owning team, and a later ad-hoc DELETE with
+  # that token destroyed a live meeting record.
   check "can read the note once in the team" \
     "$(status_as "$SHARED_TOKEN" GET "/api/meetings/$MEETING_ID/note")" 200
   aws cognito-idp admin-remove-user-from-group --user-pool-id "$POOL_ID" --region "$REGION" \
     --username "$PROBE_EMAIL" --group-name "team-$OWNING_TEAM"
+
+  # Revocation must bite immediately, not whenever a cache expires. Uses the same
+  # already-minted token, which still *claims* the team: the server is expected to
+  # re-read Cognito and refuse anyway. PATCH is the probe because a caller who
+  # gets past the ownership check is rejected at 403 by the owner-only rule, so a
+  # 403 here means the boundary leaked without anything being modified.
+  check "loses access as soon as the team is removed" \
+    "$(status_as "$SHARED_TOKEN" PATCH "/api/meetings/$MEETING_ID" "$EDIT_BODY")" 404
 else
   echo "SKIP  sharing check (MEETING_ID is in a personal team, nothing to share)"
+fi
+
+echo
+echo "Private meetings stay private — a group cannot impersonate a personal team:"
+# "나만 보기" scopes a meeting to `personal-<sub>`, derived from the owner's Cognito
+# sub. Subs are not secret: they appear in API responses. So a group literally named
+# `team-personal-<sub>` used to satisfy the ownership check, handing whoever created
+# it full read, edit, and delete of that person's private meetings. The API refuses
+# to create such a group, but the console and CLI do not — hence this check goes
+# through the CLI, exactly as the bypass did.
+OWNER_SUB=$(read_field "$TMP_JSON" owner)
+if [[ -n "$OWNER_SUB" ]]; then
+  FORGED_GROUP="team-personal-$OWNER_SUB"
+  aws cognito-idp create-group --user-pool-id "$POOL_ID" --region "$REGION" \
+    --group-name "$FORGED_GROUP" >/dev/null 2>&1
+  aws cognito-idp admin-add-user-to-group --user-pool-id "$POOL_ID" --region "$REGION" \
+    --username "$PROBE_EMAIL" --group-name "$FORGED_GROUP" >/dev/null 2>&1
+  FORGED_TOKEN=$(probe_token)
+  # Read-only probes only: if this boundary ever leaks again, the run must not be
+  # what destroys the meeting it was checking.
+  check "forged personal-team group grants no read" \
+    "$(status_as "$FORGED_TOKEN" GET "/api/meetings/$MEETING_ID")" 404
+  check "forged personal-team group grants no note" \
+    "$(status_as "$FORGED_TOKEN" GET "/api/meetings/$MEETING_ID/note")" 404
+  aws cognito-idp admin-remove-user-from-group --user-pool-id "$POOL_ID" --region "$REGION" \
+    --username "$PROBE_EMAIL" --group-name "$FORGED_GROUP" >/dev/null 2>&1
+  aws cognito-idp delete-group --user-pool-id "$POOL_ID" --region "$REGION" \
+    --group-name "$FORGED_GROUP" >/dev/null 2>&1
+else
+  echo "SKIP  personal-team forgery check (could not read the meeting owner)"
 fi
 
 echo

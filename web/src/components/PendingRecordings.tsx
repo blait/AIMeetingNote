@@ -58,9 +58,17 @@ export function PendingRecordings({ reloadKey, activeSessionId, onUploaded }: Pr
     try {
       // Audio whose session row was lost still has its chunks on disk; rebuild
       // the row so it becomes visible and uploadable again.
-      const recovered = await recoverOrphanedChunks();
-      if (recovered > 0) {
-        console.log(`Recovered ${recovered} orphaned recording(s)`);
+      //
+      // Never fatal: repair is a nicety, and letting it throw here used to put a
+      // raw IndexedDB message across the top of the app — for a user who had no
+      // local recordings at all and nothing to repair.
+      try {
+        const recovered = await recoverOrphanedChunks();
+        if (recovered > 0) {
+          console.log(`Recovered ${recovered} orphaned recording(s)`);
+        }
+      } catch (err) {
+        console.warn('Could not check for orphaned recordings', err);
       }
 
       const sessions = await listSessions();
@@ -80,8 +88,13 @@ export function PendingRecordings({ reloadKey, activeSessionId, onUploaded }: Pr
       }
 
       setRows(candidates.filter((r) => r.bytes >= MIN_USEFUL_BYTES));
+      setError(undefined);
     } catch (err) {
-      setError((err as Error).message);
+      // This is browser-local storage, not the user's meetings. Say so, rather
+      // than showing a bare DOMException that reads like the app is down.
+      console.warn('Could not read local recordings', err);
+      setRows([]);
+      setError('이 브라우저의 녹음 저장소를 읽지 못했습니다. 서버에 저장된 회의는 정상입니다.');
     }
   }, [activeSessionId]);
 

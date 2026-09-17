@@ -23,7 +23,7 @@ import {
   UsernameExistsException,
 } from '@aws-sdk/client-cognito-identity-provider';
 import { randomBytes } from 'node:crypto';
-import { ADMIN_GROUP, personalTeam, TEAM_GROUP_PREFIX } from './auth';
+import { ADMIN_GROUP, PERSONAL_TEAM_PREFIX, personalTeam, TEAM_GROUP_PREFIX } from './auth';
 
 const cognito = new CognitoIdentityProviderClient({});
 const USER_POOL_ID = process.env.USER_POOL_ID!;
@@ -49,7 +49,9 @@ export function validateTeamId(teamId: string): string {
     );
   }
   // Reserved: the personal-team namespace must stay unreachable from outside.
-  if (clean.startsWith('personal-')) throw new UserError('personal- 로 시작하는 팀 ID는 예약되어 있습니다');
+  if (clean.startsWith(PERSONAL_TEAM_PREFIX)) {
+    throw new UserError('personal- 로 시작하는 팀 ID는 예약되어 있습니다');
+  }
   return clean;
 }
 
@@ -61,9 +63,11 @@ export async function listTeamGroups(): Promise<string[]> {
       new ListGroupsCommand({ UserPoolId: USER_POOL_ID, NextToken: nextToken, Limit: 60 }),
     );
     for (const g of res.Groups ?? []) {
-      if (g.GroupName?.startsWith(TEAM_GROUP_PREFIX)) {
-        teams.push(g.GroupName.slice(TEAM_GROUP_PREFIX.length));
-      }
+      if (!g.GroupName?.startsWith(TEAM_GROUP_PREFIX)) continue;
+      const team = g.GroupName.slice(TEAM_GROUP_PREFIX.length);
+      // Never offer a reserved personal-team name as somewhere to share.
+      if (team.startsWith(PERSONAL_TEAM_PREFIX)) continue;
+      teams.push(team);
     }
     nextToken = res.NextToken;
   } while (nextToken);
@@ -79,6 +83,12 @@ async function groupsOf(username: string): Promise<{ teams: string[]; isAdmin: b
     teams: names
       .filter((n) => n.startsWith(TEAM_GROUP_PREFIX))
       .map((n) => n.slice(TEAM_GROUP_PREFIX.length))
+      // A personal team belongs to exactly one `sub` and is never a group. Without
+      // this filter, a group named `team-personal-<someone else's sub>` granted
+      // full read, edit, and delete of that person's private meetings — the API
+      // refuses to create such a group, but the AWS console and CLI do not, so the
+      // check has to live where group names become teams rather than at creation.
+      .filter((t) => !t.startsWith(PERSONAL_TEAM_PREFIX))
       .sort(),
     isAdmin: names.includes(ADMIN_GROUP),
   };
@@ -90,32 +100,29 @@ async function groupsOf(username: string): Promise<{ teams: string[]; isAdmin: b
  *
  * Group membership is baked into the ID token at sign-in, so a user added to a
  * team keeps seeing the old list until they log out and back in — not something
- * they should have to know. This is used where the answer is shown to the user;
- * authorisation still relies on the token claim, which can only ever grant less.
+ * they should have to know.
+ *
+ * Deliberately uncached. This answer decides which meetings a caller may read,
+ * edit, and delete, so a stale copy is not a stale *view* — it is access that
+ * should already have been revoked. An earlier 30-second cache here meant that
+ * removing someone from a team left them with full rights, delete included, for
+ * the rest of the window; it was reproducible 40 times out of 40 against the
+ * deployed API and it cost a real meeting record. One `AdminListGroupsForUser`
+ * per request is far cheaper than that.
  */
-const LIVE_TEAMS_TTL_MS = 30_000;
-const liveTeamsCache = new Map<string, { teams: string[]; atMs: number }>();
-
 export async function liveTeams(caller: {
   sub: string;
   email?: string;
   teams: string[];
 }): Promise<string[]> {
-  // Cached briefly: the meetings list polls every few seconds while a recording
-  // is processing, and each call would otherwise hit Cognito. Thirty seconds is
-  // short enough that a team change is picked up while the user is still looking
-  // at the screen.
-  const cached = liveTeamsCache.get(caller.sub);
-  if (cached && Date.now() - cached.atMs < LIVE_TEAMS_TTL_MS) return cached.teams;
-
   try {
     const { teams } = await groupsOf(caller.email ?? caller.sub);
     // The personal team is implicit and never a Cognito group.
-    const all = [...teams, personalTeam(caller.sub)];
-    liveTeamsCache.set(caller.sub, { teams: all, atMs: Date.now() });
-    return all;
+    return [...teams, personalTeam(caller.sub)];
   } catch (err) {
-    // A lookup failure must not break the session; the token's view still works.
+    // A lookup failure must not break the session. The token's claim is a sign-in
+    // snapshot, so falling back to it can only ever grant less than the live
+    // answer for a revoked member — the safe direction to fail.
     console.warn(`Could not read live groups: ${(err as Error).message}`);
     return caller.teams;
   }

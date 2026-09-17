@@ -18,4 +18,6 @@ web/public/config.json
 # Generated notes and transcripts contain meeting content
 output/
 .venv/
+.venv-stt/
+__pycache__/
 web/test/.*-test.cjs

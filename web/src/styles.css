@@ -701,6 +701,133 @@ h3 { font-size: 13px; margin: 0; text-transform: uppercase; letter-spacing: 0.05
 .alert.error > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 
 
+/* ---- pipeline progress ----
+   Stage-based, not percentage-based: none of the services report a completion
+   fraction, so a percentage would be invented. */
+.pipe { margin: 4px 0 14px; }
+.pipe-steps { display: flex; align-items: flex-start; }
+.pipe-step {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  position: relative;
+  text-align: center;
+}
+/* The connector sits behind the dots, drawn from each step to the previous one. */
+.pipe-step:not(:first-child)::before {
+  content: '';
+  position: absolute;
+  top: 8px;
+  right: 50%;
+  left: -50%;
+  height: 2px;
+  background: var(--border);
+}
+.pipe-step.done::before, .pipe-step.active::before { background: var(--accent); }
+.pipe-dot {
+  position: relative;
+  z-index: 1;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 10px;
+  color: var(--bg);
+  background: var(--surface-3);
+  border: 2px solid var(--border);
+}
+.pipe-step.done .pipe-dot { background: var(--accent); border-color: var(--accent); }
+.pipe-step.active .pipe-dot {
+  background: var(--accent);
+  border-color: var(--accent);
+  /* Motion is the only honest signal available: it says "working", not "how far". */
+  animation: pipe-pulse 1.6s ease-in-out infinite;
+}
+.pipe.failed .pipe-dot { background: var(--surface-3); border-color: var(--failed); }
+.pipe.failed .pipe-step::before { background: var(--failed); opacity: 0.4; }
+.pipe-label { font-size: 11px; color: var(--muted); line-height: 1.35; }
+.pipe-step.active .pipe-label { color: var(--text); font-weight: 600; }
+.pipe-step.done .pipe-label { color: var(--text-dim); }
+.pipe-hint { margin: 11px 0 0; text-align: center; }
+@keyframes pipe-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 var(--accent-dim); }
+  50% { box-shadow: 0 0 0 5px var(--accent-dim); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pipe-step.active .pipe-dot { animation: none; }
+}
+
+/* ---- chat transcript ----
+   A meeting is dialogue, so it reads as messages rather than as a document. */
+.chat { display: flex; flex-direction: column; gap: 10px; padding-bottom: 8px; }
+.chat-note {
+  margin-bottom: 4px;
+  padding: 8px 11px;
+  background: var(--surface-2);
+  border-radius: var(--radius-sm);
+}
+.chat-row { display: flex; gap: 8px; align-items: flex-start; }
+/* The most talkative speaker sits on the right, messenger-style. */
+.chat-row.mine { flex-direction: row-reverse; }
+.chat-avatar {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  /* Aligns with the bubble, not the name above it. */
+  margin-top: 18px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text);
+}
+/* min-width: 0 lets long unbroken text wrap instead of widening the row.
+   align-items keeps a short bubble from stretching to the column width. */
+.chat-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  min-width: 0;
+  max-width: 76%;
+}
+.chat-row.mine .chat-body { align-items: flex-end; }
+.chat-head { display: flex; gap: 7px; align-items: baseline; padding: 0 3px; }
+.chat-row.mine .chat-head { flex-direction: row-reverse; }
+.chat-name { font-size: 12px; font-weight: 600; }
+.chat-time { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.chat-bubble {
+  padding: 9px 13px;
+  font-size: 14px;
+  line-height: 1.7;
+  color: var(--text-dim);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  /* Asymmetric corner points at the speaker, as messengers do. */
+  border-radius: 4px 14px 14px 14px;
+  /* Korean has few break opportunities, so a long URL or term would otherwise
+     stretch the bubble past its container. */
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.chat-row.mine .chat-bubble {
+  color: var(--text);
+  background: var(--accent-dim);
+  border-color: transparent;
+  border-radius: 14px 4px 14px 14px;
+}
+/* Consecutive bubbles from one speaker lose the pointer, so a run reads as a run. */
+.chat-body .chat-bubble + .chat-bubble { border-radius: 14px; }
+@media (max-width: 700px) {
+  .chat-body { max-width: 86%; }
+  .chat-avatar { width: 26px; height: 26px; font-size: 12px; }
+}
+
 /* ---- note editor ---- */
 .note-editor {
   display: flex;
@@ -713,21 +840,44 @@ h3 { font-size: 13px; margin: 0; text-transform: uppercase; letter-spacing: 0.05
 .ne-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 /* The spacer must be able to grow, or the buttons sit on top of the label. */
 .ne-bar .spacer { flex: 1 1 auto; }
-.ne-input {
+.ne-bar code {
+  padding: 1px 5px;
+  font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace;
+  background: var(--surface-2);
+  border-radius: 4px;
+}
+
+/* ---- WYSIWYG editor (BlockNote) ----
+   Its own stylesheet ships light-themed defaults and its own font stack, so the
+   overrides here are the minimum needed to make it look like the rest of the app
+   rather than a pasted-in widget. */
+.bn-wrap {
   flex: 1 1 auto;
-  width: 100%;
   min-height: 55vh;
-  padding: 14px 16px;
-  resize: vertical;
-  /* Monospace: the content is markdown being edited as source. */
-  font: 13px/1.7 ui-monospace, SFMono-Regular, Menlo, 'Apple SD Gothic Neo', monospace;
-  color: var(--text);
+  overflow: auto;
   background: var(--surface);
   border: 1px solid var(--border-strong);
   border-radius: var(--radius);
-  tab-size: 2;
 }
-.ne-input:focus { outline: none; border-color: var(--accent); }
+.bn-loading { padding: 12px 16px 0; }
+.bn-wrap .bn-container { background: transparent; }
+/* Match the reader: same size and rhythm, so switching to edit is not a jolt. */
+.bn-wrap .bn-editor {
+  padding: 14px 16px;
+  font-size: 14px;
+  line-height: 1.75;
+  color: var(--text);
+  font-family: inherit;
+}
+.bn-wrap .bn-block-content h1,
+.bn-wrap .bn-block-content h2,
+.bn-wrap .bn-block-content h3 { color: var(--text); font-weight: 600; }
+.bn-wrap .bn-block-content h1 { font-size: 17px; }
+.bn-wrap .bn-block-content h2 { font-size: 15px; }
+.bn-wrap .bn-block-content h3 { font-size: 14px; }
+.bn-wrap table { border-collapse: collapse; }
+.bn-wrap th, .bn-wrap td { border-color: var(--border) !important; }
+.bn-wrap th { background: var(--surface-2); }
 
 /* ---- modal (password change) ---- */
 .modal-backdrop {

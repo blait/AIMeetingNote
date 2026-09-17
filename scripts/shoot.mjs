@@ -63,7 +63,10 @@ async function signIn() {
           id_token: token,
           access_token: token,
           token_type: 'Bearer',
-          profile: { sub: 'local', email: 'blair2@naver.com' },
+          // Only used to render the header; the API authorises on the token itself.
+          // Set SHOOT_EMAIL to match a real account when a screenshot needs to show
+          // owner-specific controls.
+          profile: { sub: 'local', email: process.env.SHOOT_EMAIL ?? 'you@example.com' },
           expires_at: Math.floor(Date.now() / 1000) + 7200,
         }),
       );

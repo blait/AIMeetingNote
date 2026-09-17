@@ -18,6 +18,158 @@ export interface NoteContext {
 /** Marks the title line so it can be parsed back out unambiguously. */
 export const TITLE_PREFIX = '# ';
 
+/**
+ * Builds the prompt that reconciles two transcripts of the same audio.
+ *
+ * Two engines run over every recording because each is good at something the
+ * other is not, measured on our own meetings:
+ *
+ *  - **Transcribe** knows who spoke when. It is the only source of speaker turns
+ *    and timestamps here, and its diarization is what the app already renders.
+ *  - **Qwen3-ASR** writes the words more accurately. On a public labelled set it
+ *    scored 3.64% CER against Transcribe's 4.34%, and on the 59-minute meeting it
+ *    spelled Bedrock the same way all 11 times where Transcribe alternated
+ *    between 배드락 (9x) and 베드락 (2x).
+ *
+ * So the wording comes from Qwen and the attribution from Transcribe. The model is
+ * asked to align them by content rather than by timestamp: Qwen's text is one flat
+ * run with no turn boundaries, and the two engines segment audio differently, so
+ * matching on time alone would cut sentences in the wrong places.
+ *
+ * The output is parsed back into `DialogueTurn[]`, which is why the line format is
+ * a hard contract rather than a suggestion.
+ *
+ * This call produces *only* the corrected transcript. Asking for the note in the
+ * same response overran the output ceiling: reproducing a 59-minute transcript is
+ * ~25k tokens before the note is even started, and the whole reply came back empty
+ * with `stopReason=max_tokens`. The note is a second call over the corrected text,
+ * which also means it reads clean input rather than two conflicting sources.
+ */
+export interface ReconcileContext extends NoteContext {
+  /** Speaker labels Transcribe found, so the model knows the expected cast. */
+  speakerLabels: string[];
+}
+
+export function buildReconcilePrompt(
+  transcribeDialogue: string,
+  qwenText: string,
+  ctx: ReconcileContext,
+): string {
+  const lines: string[] = [
+    '같은 회의 녹음을 두 개의 음성인식 엔진으로 전사했습니다.',
+    '두 전사문을 대조해 하나의 정확한 전사문을 만들고, 이어서 미팅노트를 작성하세요.',
+    '',
+    '## 두 전사문의 성격',
+    '',
+    '**A. Transcribe 전사문** — 화자 구분과 발언 시각이 있습니다. 단어 정확도는 B보다 낮습니다.',
+    '  띄어쓰기가 뭉개지거나(예: "해드려야되는부분이지만") 같은 영어 단어를 매번 다르게',
+    '  음차하는 경향이 있습니다(예: Bedrock을 "배드락"과 "베드락"으로 혼용).',
+    '',
+    '**B. Qwen 전사문** — 단어가 더 정확하지만 화자 구분과 시각이 전혀 없습니다.',
+    '',
+  ];
+
+  const meta: string[] = [];
+  if (ctx.title) meta.push(`- 사용자가 지정한 회의명: ${ctx.title}`);
+  const kst = toKst(ctx.startUtc);
+  if (kst) meta.push(`- 일시(KST): ${kst}`);
+  if (ctx.durationSec) meta.push(`- 길이: 약 ${Math.round(ctx.durationSec / 60)}분`);
+  if (ctx.attendees?.length) meta.push(`- 참석자: ${ctx.attendees.join(', ')}`);
+  meta.push(`- Transcribe가 찾은 화자: ${ctx.speakerLabels.join(', ')}`);
+  lines.push('## 회의 정보', ...meta, '');
+
+  lines.push(
+    '## 작업 1 — 전사문 재작성',
+    '',
+    '- **말의 내용은 B(Qwen)를 기준으로** 쓰세요. B가 더 정확합니다.',
+    '- **화자와 시각은 A(Transcribe)에서** 가져오세요. B에는 그 정보가 없습니다.',
+    '- 시각이 아니라 **말의 내용을 맞춰서** 대응시키세요. 두 엔진의 구간 나눔이 다릅니다.',
+    `- 화자는 A에 나온 라벨(${ctx.speakerLabels.join(', ')})만 쓰세요. 새 화자를 만들지 마세요.`,
+    '- 양쪽이 다르게 적은 단어는 **문맥상 맞는 쪽**을 고르세요. 한쪽이 뜻이 통하지 않으면',
+    '  그쪽이 오인식입니다.',
+    '- 영어 기술 용어는 **원문 표기로 복원**하세요 (예: "배드락"·"베드락" → `Bedrock`,',
+    '  "람다" → `Lambda`, "셰어드 리스폰서빌리티" → `Shared Responsibility`,',
+    '  "에이전트 코어" → `AgentCore`). 같은 단어는 전체에서 한 가지로 통일하세요.',
+    '- 같은 단어가 3번 이상 연속 반복되면(예: "네 네 네 네 네…") 음성인식 오류이므로',
+    '  한 번으로 줄이세요.',
+    '- 읽기 힘든 간투사("어", "음", "그", "뭐")는 **뜻이 바뀌지 않는 범위에서만** 정리하세요.',
+    '- **없는 말을 만들지 마세요.** 한쪽에만 있고 다른 쪽에 없는 내용은 남기되,',
+    '  양쪽 모두에 근거가 없는 문장은 쓰지 마세요.',
+    '',
+    '### 전사문 출력 형식 — 정확히 이 형식이어야 합니다',
+    '',
+    '```',
+    '<<<TRANSCRIPT>>>',
+    '[H:MM:SS] spk_0: 발언 내용',
+    '[H:MM:SS] spk_1: 발언 내용',
+    '<<<END>>>',
+    '```',
+    '',
+    '- 한 줄에 한 발언. 줄 앞에 시각을 대괄호로, 그다음 화자 라벨과 콜론.',
+    '- 시각은 A에 있는 값을 쓰세요. 발언이 길면 줄 안에서 이어 쓰고 줄을 나누지 마세요.',
+    '- 같은 화자가 이어 말하면 하나의 줄로 합치세요.',
+    '',
+    '전사문만 출력하세요. 요약이나 노트는 쓰지 마세요 — 그것은 별도로 요청합니다.',
+    '',
+    '---',
+    '',
+    '## A. Transcribe 전사문 (화자·시각 있음)',
+    '',
+    transcribeDialogue,
+    '',
+    '## B. Qwen 전사문 (단어 정확, 화자 없음)',
+    '',
+    qwenText,
+  );
+
+  return lines.join('\n');
+}
+
+/** Delimits the transcript in the reconcile output. */
+export const TRANSCRIPT_OPEN = '<<<TRANSCRIPT>>>';
+export const TRANSCRIPT_CLOSE = '<<<END>>>';
+
+/**
+ * Parses the corrected transcript back into turns.
+ *
+ * Returns `undefined` when nothing parseable came back, so the caller falls back to
+ * the Transcribe dialogue rather than showing an empty transcript — a malformed
+ * response must not lose the meeting.
+ *
+ * The markers are optional on purpose: models sometimes emit the lines without them,
+ * and the line format alone is unambiguous enough to scan for.
+ */
+export function parseReconciled(
+  raw: string,
+): Array<{ speaker: string; startSec: number; text: string }> | undefined {
+  const open = raw.indexOf(TRANSCRIPT_OPEN);
+  const body =
+    open >= 0
+      ? raw.slice(open + TRANSCRIPT_OPEN.length, indexOrEnd(raw, TRANSCRIPT_CLOSE, open))
+      : raw;
+
+  const turns: Array<{ speaker: string; startSec: number; text: string }> = [];
+  // `[0:01:23] spk_0: text` — the hour may be omitted.
+  const line = /^\[(\d+):(\d{1,2}):(\d{2})\]\s*([^:]+?):\s*(.+)$/;
+  for (const candidate of body.split('\n')) {
+    const m = line.exec(candidate.trim());
+    if (!m) continue;
+    const [, h, min, s, speaker, text] = m;
+    turns.push({
+      speaker: speaker!.trim(),
+      startSec: Number(h) * 3600 + Number(min) * 60 + Number(s),
+      text: text!.trim(),
+    });
+  }
+
+  return turns.length ? turns : undefined;
+}
+
+function indexOrEnd(haystack: string, needle: string, from: number): number | undefined {
+  const i = haystack.indexOf(needle, from);
+  return i < 0 ? undefined : i;
+}
+
 /** Renders a UTC instant in Asia/Seoul, which has no DST (fixed +09:00). */
 function toKst(utc?: string): string | undefined {
   if (!utc) return undefined;

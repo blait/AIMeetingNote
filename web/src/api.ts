@@ -11,10 +11,13 @@
  *      the exact bytes sent. Lambda function URLs reject unsigned payloads.
  */
 
+/** Must stay in step with `MeetingStatus` in api/src/lib/ddb.ts. */
 export type MeetingStatus =
   | 'PENDING_UPLOAD'
   | 'UPLOADED'
   | 'TRANSCRIBING'
+  /** A second engine is re-transcribing on a GPU for better word accuracy. */
+  | 'REFINING'
   | 'SUMMARIZING'
   | 'DONE'
   | 'FAILED';
@@ -40,6 +43,26 @@ export interface ManagedUser {
   enabled?: boolean;
   teams: string[];
   isAdmin: boolean;
+}
+
+/** One speaker's continuous stretch of speech. */
+export interface Turn {
+  speaker: string;
+  /** Offset from the start of the recording, in seconds. */
+  startSec: number;
+  text: string;
+}
+
+export interface TurnsResponse {
+  turns: Turn[];
+  /** Speaker label → the name a user gave it. */
+  speakerMap: Record<string, string>;
+  /**
+   * True when a model reconciled two engines' transcripts to produce this text,
+   * false when it is one engine's raw output. Shown to the reader, because a
+   * corrected transcript and a raw one deserve different trust.
+   */
+  refined: boolean;
 }
 
 export interface MeetingSummary {
@@ -148,6 +171,17 @@ export const api = {
 
   async transcript(meetingId: string): Promise<string> {
     return (await request(`/meetings/${encodeURIComponent(meetingId)}/transcript`)).text();
+  },
+
+  /**
+   * Speaker turns as data, for the chat-bubble view.
+   *
+   * Separate from `transcript()`, which returns rendered markdown: bubbles need each
+   * turn on its own to group consecutive ones and colour by speaker, and parsing our
+   * own markdown back apart on the client would be a second, weaker parser.
+   */
+  async turns(meetingId: string): Promise<TurnsResponse> {
+    return asJson(await request(`/meetings/${encodeURIComponent(meetingId)}/turns`));
   },
 
   async note(meetingId: string): Promise<string> {

@@ -19,6 +19,16 @@ type Verifier = ReturnType<typeof CognitoJwtVerifier.create>;
 /** Groups with this prefix are teams; anything else is a role. */
 export const TEAM_GROUP_PREFIX = 'team-';
 
+/**
+ * Reserved namespace for per-user private teams.
+ *
+ * A team id starting with this is derived from a Cognito `sub` and must never be
+ * satisfiable by group membership: `sub`s appear in API responses, so anyone able
+ * to create a group could otherwise name it `team-personal-<sub>`, join it, and
+ * read that user's "나만 보기" meetings.
+ */
+export const PERSONAL_TEAM_PREFIX = 'personal-';
+
 /** Membership of this group unlocks the user-management routes. */
 export const ADMIN_GROUP = 'admins';
 
@@ -44,13 +54,12 @@ export interface Caller {
   sub: string;
   email?: string;
   /**
-   * Teams the caller may read. Never empty.
+   * Teams the caller's token claims. Never empty.
    *
    * Read from the token's `cognito:groups` claim, which is a snapshot from when
-   * the token was issued: a team added since then is absent until the token is
-   * refreshed. That is fine for authorising a read — a stale token can only ever
-   * grant *less* — but it is wrong for listing the teams a user could pick from,
-   * so `liveTeams()` re-reads the source for that.
+   * the token was issued: a team added since then is absent, and a team removed
+   * since then is still listed. So this is a fallback, not the authority —
+   * `liveTeams()` re-reads Cognito and is what every team decision goes through.
    */
   teams: string[];
   /** Where new meetings land. */
@@ -67,7 +76,7 @@ export class Forbidden extends Error {}
  * makes "not shared" the default rather than something to remember to configure.
  */
 export function personalTeam(sub: string): string {
-  return `personal-${sub}`;
+  return `${PERSONAL_TEAM_PREFIX}${sub}`;
 }
 
 export async function authenticate(
@@ -92,6 +101,10 @@ export async function authenticate(
     .filter((g) => g.startsWith(TEAM_GROUP_PREFIX))
     .map((g) => g.slice(TEAM_GROUP_PREFIX.length))
     .filter(Boolean)
+    // No group can confer a personal team — see PERSONAL_TEAM_PREFIX. Filtered on
+    // this path too, not only in `groupsOf`, so the fallback used when the Cognito
+    // lookup fails cannot be the way in.
+    .filter((t) => !t.startsWith(PERSONAL_TEAM_PREFIX))
     .sort();
 
   // The personal team is always readable, so a user never loses access to their

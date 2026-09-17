@@ -4,6 +4,7 @@ const LABELS: Record<MeetingSummary['status'], { text: string; cls: string }> = 
   PENDING_UPLOAD: { text: '업로드 대기', cls: 'pending' },
   UPLOADED: { text: '업로드됨', cls: 'pending' },
   TRANSCRIBING: { text: '전사 중', cls: 'working' },
+  REFINING: { text: '정밀 전사 중', cls: 'working' },
   SUMMARIZING: { text: '노트 생성 중', cls: 'working' },
   DONE: { text: '완료', cls: 'done' },
   FAILED: { text: '실패', cls: 'failed' },

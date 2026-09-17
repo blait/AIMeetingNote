@@ -12,9 +12,23 @@
  */
 
 const DB_NAME = 'meeting-stt';
-const DB_VERSION = 1;
+/**
+ * Bumped from 1 to repair databases that exist but have no object stores.
+ *
+ * `indexedDB.open(name)` with no version creates the database at version 1 with
+ * nothing in it. Recovery used to open that way, so on a browser that had never
+ * run the app the empty database won every race: opening at version 1 afterwards
+ * matched the existing version, `onupgradeneeded` never fired, and every call
+ * failed with "One of the specified object stores was not found" — permanently,
+ * since nothing would ever trigger an upgrade. The versionless open is gone, but
+ * already-broken browsers need a version change to get an upgrade event at all.
+ *
+ * The store creation below is guarded by `contains()`, so this is idempotent and
+ * loses no existing recordings.
+ */
+const DB_VERSION = 2;
 /** One record per chunk, so a write is small and append-only. */
-const CHUNK_STORE = 'recording-chunks';
+export const CHUNK_STORE = 'recording-chunks';
 /** One record per recording session, holding its metadata. */
 const SESSION_STORE = 'recording-sessions';
 
@@ -34,9 +48,15 @@ export interface RecordingSession {
 
 let dbPromise: Promise<IDBDatabase> | undefined;
 
-function openDb(): Promise<IDBDatabase> {
-  dbPromise ??= new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
+/**
+ * The one place the database is opened.
+ *
+ * Exported so recovery reuses it: a second opener that passed no version was
+ * what created the store-less database this module then could not upgrade.
+ */
+function open(version: number | undefined): Promise<IDBDatabase> {
+  return new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open(DB_NAME, version);
     request.onupgradeneeded = () => {
       const db = request.result;
       if (!db.objectStoreNames.contains(SESSION_STORE)) {
@@ -52,6 +72,34 @@ function openDb(): Promise<IDBDatabase> {
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error ?? new Error('IndexedDB open failed'));
   });
+}
+
+export function openDb(): Promise<IDBDatabase> {
+  dbPromise ??= (async () => {
+    let db = await open(DB_VERSION);
+    if (db.objectStoreNames.contains(SESSION_STORE) && db.objectStoreNames.contains(CHUNK_STORE)) {
+      return db;
+    }
+
+    // A database at or above our version but missing its stores. Nothing can be
+    // stored or read, and no future open would trigger an upgrade to fix it, so
+    // the app would stay broken until the user cleared site data by hand.
+    // Deleting is safe precisely because there are no stores: there is no
+    // recording in here to lose.
+    console.warn(`IndexedDB "${DB_NAME}" had no object stores; recreating it`);
+    db.close();
+    await new Promise<void>((resolve, reject) => {
+      const request = indexedDB.deleteDatabase(DB_NAME);
+      request.onsuccess = () => resolve();
+      request.onerror = () => reject(request.error ?? new Error('IndexedDB delete failed'));
+      // Another tab holding the old handle blocks the delete; the reopen below
+      // still has to happen, so do not hang waiting for it.
+      request.onblocked = () => resolve();
+    });
+
+    db = await open(DB_VERSION);
+    return db;
+  })();
   return dbPromise;
 }
 

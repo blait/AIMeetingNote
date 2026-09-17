@@ -12,11 +12,13 @@
  *
  * Kept as a permanent repair path rather than a one-off script: any future crash
  * between creating a session and writing its metadata leaves the same shape.
+ *
+ * The database is opened through `recordingStore.openDb` rather than directly.
+ * Opening it here with `indexedDB.open(name)` — no version — created the database
+ * at version 1 with no object stores whenever recovery ran first, which broke the
+ * app outright for anyone whose browser had never stored a recording.
  */
-import { createSession, listSessions } from './recordingStore';
-
-const DB_NAME = 'meeting-stt';
-const CHUNK_STORE = 'recording-chunks';
+import { CHUNK_STORE, createSession, listSessions, openDb } from './recordingStore';
 
 export interface OrphanGroup {
   sessionId: string;
@@ -24,14 +26,6 @@ export interface OrphanGroup {
   chunkCount: number;
   /** Recovered from the id, which encodes when recording began. */
   startedAtUtc?: string;
-}
-
-function openDb(): Promise<IDBDatabase> {
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open(DB_NAME);
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
 }
 
 /** `rec-1789025529536-ljso2z` → the embedded start instant. */

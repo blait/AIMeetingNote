@@ -13,6 +13,13 @@ import { getJson, putJson, putText } from '../lib/s3io';
 
 const lambda = new LambdaClient({});
 const SUMMARIZE_FN = process.env.SUMMARIZE_FUNCTION_NAME!;
+/**
+ * Hands off to the second-engine pass when configured.
+ *
+ * Falls back to summarizing directly when unset, so the pipeline behaves exactly as
+ * it did before the GPU worker existed.
+ */
+const REFINE_FN = process.env.REFINE_FUNCTION_NAME ?? '';
 
 interface JobStateChangeEvent {
   detail: {
@@ -62,17 +69,17 @@ export async function processCompletedJob(meetingId: string): Promise<void> {
   );
 
   await updateMeeting(meetingId, {
-    status: 'SUMMARIZING',
+    status: REFINE_FN ? 'REFINING' : 'SUMMARIZING',
     rawTranscriptKey: rawKey,
     dialogueKey,
     dialogueTextKey,
     speakers,
   });
 
-  // Async invoke: summarization can take minutes and must not hold this handler.
+  // Async invoke: the next stage takes minutes and must not hold this handler.
   await lambda.send(
     new InvokeCommand({
-      FunctionName: SUMMARIZE_FN,
+      FunctionName: REFINE_FN || SUMMARIZE_FN,
       InvocationType: 'Event',
       Payload: Buffer.from(JSON.stringify({ meetingId })),
     }),

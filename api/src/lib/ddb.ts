@@ -15,10 +15,18 @@ export const doc = DynamoDBDocumentClient.from(new DynamoDBClient({}), {
   marshallOptions: { removeUndefinedValues: true },
 });
 
+/**
+ * Pipeline stages, in the order the UI shows them.
+ *
+ * `REFINING` is the second-engine pass: a GPU worker re-transcribes the audio with
+ * Qwen3-ASR while Transcribe's speaker turns are already in hand. It sits between
+ * transcription and note generation because the note is written from both.
+ */
 export type MeetingStatus =
   | 'PENDING_UPLOAD'
   | 'UPLOADED'
   | 'TRANSCRIBING'
+  | 'REFINING'
   | 'SUMMARIZING'
   | 'DONE'
   | 'FAILED';
@@ -75,6 +83,21 @@ export interface MeetingItem {
   rawTranscriptKey?: string;
   dialogueKey?: string;
   dialogueTextKey?: string;
+  /**
+   * Plain text from the second engine (Qwen3-ASR), when the GPU worker produced it.
+   *
+   * Has no speaker labels or timestamps — those only exist in the Transcribe
+   * output. Absent when the worker failed or has not run, which is why every
+   * reader treats it as optional.
+   */
+  qwenTextKey?: string;
+  /**
+   * Speaker-attributed turns after the model reconciled both transcripts.
+   *
+   * Preferred over `dialogueKey` for display. Kept as a separate key so a bad
+   * reconcile can be discarded without having lost the Transcribe original.
+   */
+  reconciledKey?: string;
   noteKey?: string;
   notePreview?: string;
   /** Set when a human edited the note, so regeneration can warn before discarding it. */

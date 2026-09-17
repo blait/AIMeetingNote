@@ -1,235 +1,307 @@
-# meeting-stt
+# AI Meeting Note
 
-회의를 브라우저에서 바로 녹음하거나 녹음 파일을 올리면, 전사(STT)하고 LLM으로 미팅노트를
-만들어 캘린더에 일정 블록으로 넣어 주는 도구. 블록을 클릭하면 전사문과 노트가 나온다.
-일·주·월 뷰를 제공하고, **팀 단위로 캘린더를 공유**한다.
+회의 녹음을 전사해 한국어 미팅노트로 정리하는 웹 도구. AWS 서버리스로 동작하고, 퍼블릭
+엔드포인트는 CloudFront 하나뿐이다.
 
-일정 제목은 전사 후 노트에서 자동으로 만들어진다. 외부 캘린더 연동은 없다 — 녹음 자체가
-캘린더 항목이다.
+두 개의 음성인식 엔진을 함께 돌리는 것이 이 프로젝트의 핵심이다 — Amazon Transcribe가 화자를
+구분하고, Qwen3-ASR이 단어를 더 정확하게 받아쓰고, Claude Sonnet이 둘을 대조해 보정한 전사문과
+노트를 만든다.
 
-퍼블릭 액세스는 전부 차단되어 있고, **CloudFront 엔드포인트 하나만** 열려 있다.
+---
 
-## 구성
+## 기능
+
+**녹음과 업로드**
+- 브라우저에서 바로 녹음. MediaRecorder가 5초마다 조각을 IndexedDB에 저장하므로 탭이 죽거나
+  인터넷이 끊겨도 마지막 5초만 잃는다.
+- 파일 업로드(드래그 앤 드롭). `m4a`, `mp4`, `webm`, `mp3`, `wav`, `flac`, `ogg`, `amr`.
+- 업로드 전 녹음은 목록에서 확인·다운로드·재업로드할 수 있다.
+- 녹음 시각은 파일 내부 메타데이터(mp4 `mvhd`)에서 읽는다. 파일 mtime은 복사 시각이라 쓰지 않는다.
+
+**전사와 노트**
+- 화자 분리(Transcribe, 최대 10명)와 발언 시각.
+- 두 엔진의 전사문을 Sonnet이 대조해 오인식을 보정한다. 영어 기술 용어를 원문 표기로 복원하는
+  것이 실제로 가장 큰 차이다 — 아래 [측정 결과](#측정-결과) 참고.
+- 노트는 `요약 / 논의사항 / 결정사항 / 액션아이템(담당·기한) / 후속 확인 필요` 형식. 제목은
+  모델이 캘린더 일정용으로 30자 이내로 만든다.
+- 노트는 노션 스타일 WYSIWYG 편집기로 수정한다. 마크다운 문법이 화면에 보이지 않는다.
+- 전사문은 카카오톡 같은 말풍선 UI. 화자별 색·아바타, 연속 발언 묶기.
+- 화자 라벨(`spk_0`)에 실제 이름을 지정하면 전사문과 노트에 반영된다.
+
+**일정과 공유**
+- 일별·주별·월별 캘린더. 접을 수 있고 기본 화면은 최근 노트 목록이다.
+- 팀(Cognito 그룹) 단위 공유. 한 노트를 여러 팀에 동시 공유할 수 있고 "나만 보기"도 된다.
+- 다른 팀 노트는 목록·캘린더·직접 접근 모두 차단된다. 403이 아니라 404로 응답해 ID 존재 여부도
+  노출하지 않는다.
+
+**계정**
+- 자체 회원가입 없음. 관리자가 계정을 만들어 임시 비밀번호를 직접 전달한다.
+- 로그인 후 비밀번호 변경, 관리자용 사용자·팀 관리 화면.
+
+**처리 상태**
+- `업로드 → 음성 인식 → 정밀 전사 → 보정·노트 작성` 4단계를 진행률 바로 표시한다.
+- 퍼센트는 쓰지 않는다. Transcribe가 완료율을 주지 않으므로 만들면 거짓 숫자가 된다.
+
+---
+
+## 사용 방법
+
+### 처음 들어갔을 때
+
+1. 관리자에게 받은 주소로 접속 → **로그인** → 임시 비밀번호로 첫 로그인 시 새 비밀번호를 정한다.
+2. **녹음 시작**을 누르면 마이크 권한을 묻는다. 허용하면 녹음이 시작된다.
+3. 회의가 끝나면 **정지** → **업로드**. 이후는 자동이다.
+4. 처리가 끝나면 목록에 노트가 나타난다. 화면을 열어두면 자동으로 갱신된다.
+
+이미 녹음한 파일이 있으면 **파일 업로드**를 쓰거나 창에 끌어다 놓는다. 이때 회의 일정
+(년월일·시간)을 지정할 수 있다.
+
+### 노트 다루기
+
+- **미팅노트 / 전사문** 탭으로 전환.
+- **노트 수정** — WYSIWYG 편집기가 열린다. `/`를 입력하면 제목·목록·표를 삽입할 수 있다.
+- **노트 재생성** — 전사문에서 노트를 다시 만든다. 직접 수정한 노트가 있으면 경고한다.
+- **화자 이름 지정** — `spk_0` 같은 라벨에 실제 이름을 넣는다.
+- **공유 범위 변경** — 팀 배지 옆 버튼. 본인이 속한 팀만 선택할 수 있다.
+- **복사** — 전문을 클립보드로 가져간다.
+
+### 관리자
+
+우측 상단 `···` → **사용자 관리**.
+
+- **계정 만들기** — 이메일과 팀을 지정한다. 결과 화면의 임시 비밀번호는 **저장되지 않으므로 그
+  자리에서 복사해 전달**해야 한다. 「안내문 전체 복사」가 주소·아이디·비밀번호를 한 번에 담아 준다.
+- **팀 추가** — 기존 팀은 드롭다운에서 고르고, 새 팀은 `＋ 새 팀` 버튼으로 만든다. 타이핑으로만
+  추가하면 오타 하나가 중복 팀을 만든다.
+- **비밀번호 재발급** — 임시 비밀번호 7일 기한이 지난 계정에 쓴다.
+
+메일 발송은 쓰지 않는다. Cognito 기본 발신자는 Gmail이 버리고 SES는 도메인 DKIM이 필요해서,
+초대 정보를 직접 전달하는 방식으로 정착했다.
+
+---
+
+## 아키텍처
 
 ```
-브라우저 ──HTTPS──> CloudFront (외부에 열린 유일한 엔드포인트)
-                      ├── default  → S3 site 버킷    [OAC, 퍼블릭 차단]
-                      └── /api/*   → Lambda FURL     [AWS_IAM + OAC]
-                                       └─ X-Id-Token 검증 (Cognito)
+브라우저 ──HTTPS──> CloudFront ─┬─ default → S3 (정적 SPA)       [OAC, 퍼블릭 차단]
+                                └─ /api/*  → Lambda Function URL [AWS_IAM + OAC]
+                                              └─ X-Id-Token 검증
 
-녹음/업로드 → presigned PUT → S3 → EventBridge
-   → IngestFn              길이·시작시각 확정, Transcribe 시작
-   → TranscribeCompleteFn  화자분리 결과를 대화문으로 변환
-   → SummarizeFn           Bedrock(Claude Sonnet 5)으로 노트 + 일정 제목 생성
+Cognito Hosted UI (로그인 — AWS 관리 도메인)
 
-ReaperFn (10분)  파이프라인 중간에 멈춘 회의 보정
+업로드: POST /api/uploads → presigned PUT → S3 uploads/
+          │ S3 → EventBridge (Object Created)
+          ▼
+   IngestFn ── mvhd 파싱 → Transcribe 시작 (ko-KR, 화자분리)
+          │ EventBridge (Transcribe Job State Change)
+          ▼
+   TranscribeCompleteFn ── 화자별 대화문 생성 → RefineFn 호출
+          ▼
+   RefineFn ── SSM SendCommand → GPU 서버에서 Qwen3-ASR 전사
+          │ S3 → EventBridge (qwen-transcripts/*.txt 도착)
+          ▼
+   SummarizeFn ── Sonnet 이 두 전사문 대조 → 보정 전사문 + 노트 → DONE
+
+   ReaperFn (10분 주기) ── 중간에 멈춘 미팅 보정
 ```
 
-STT는 **Amazon Transcribe ko-KR + 화자분리**. 실제 녹음으로 비교했을 때 Bedrock의
-Voxtral은 한국어에서 사용 불가 수준이었다(다른 언어가 섞인 출력).
+### 왜 이런 구조인가
+
+**CloudFront 하나만 노출.** S3 버킷 두 개 모두 퍼블릭 완전 차단이고, API는 Function URL을
+`AWS_IAM`으로 잠근 뒤 OAC로만 접근한다. 데이터는 전부 JWT가 필요하다.
+
+**토큰이 `Authorization`이 아니라 `X-Id-Token`에 실린다.** OAC가 `SigningBehavior: always`로
+origin 요청에 직접 서명하면서 뷰어의 `Authorization` 헤더를 덮어쓴다. `no-override`로 피할 수도
+없다 — 그러면 CloudFront가 서명을 하지 않고 `AWS_IAM` Function URL이 403을 반환한다.
+
+**POST/PUT은 브라우저가 body 해시를 계산한다.** Lambda Function URL은 unsigned payload를
+지원하지 않으므로 프런트가 `x-amz-content-sha256`을 직접 채운다. 빠뜨리면 모든 변경 요청이
+`InvalidSignatureException`이 된다.
+
+**Step Functions 대신 EventBridge.** Step Functions에는 Transcribe용 `.sync` 통합이 없어서 결국
+폴링 루프를 손으로 짜게 된다. `Transcribe Job State Change`가 네이티브 완료 신호이고 실패 시
+사유까지 실어 준다. 단 이 이벤트는 **best-effort 전달**이므로 `ReaperFn`이 필수 보정 장치다
+(선택적 장식이 아니다).
+
+**전사문·노트 본문은 S3에, DynamoDB에는 키와 프리뷰만.** 단어별 타임스탬프가 붙은 diarization
+JSON이 수백 KB로 DynamoDB 400KB 항목 한계를 넘는다.
+
+**GPU는 상주 인스턴스 한 대, SSM으로 작업 전달.** 회의마다 인스턴스를 띄우면 vLLM 설치와 모델
+로딩에 15~20분이 들어 실제 전사(2~3분)보다 준비가 비싸다. 상주 서버는 그 상태를 따뜻하게
+유지한다. HTTP 서비스를 띄우지 않은 이유는 인바운드 포트·보안그룹·프로세스 관리가 전부
+불필요해지기 때문이다.
+
+---
+
+## 인프라 구성
+
+| 구성요소 | 사양 |
+|---|---|
+| S3 | 2개 버킷(정적 사이트, 데이터). 모두 `BLOCK_ALL`, SSE-S3, HTTPS 강제 |
+| CloudFront | PriceClass 200(서울 포함), OAC 2개, `errorResponses` 없음 |
+| DynamoDB | 단일 테이블, on-demand, PK `pk` / SK `sk`, GSI1(팀·시각), TTL, PITR 35일 |
+| Cognito | 사용자 풀(자체가입 차단), Hosted UI(CLASSIC), 팀 = `team-*` 그룹, 관리자 = `admins` |
+| Lambda | 6개 · Node 22 · ARM64 · 로그 보존 14일 |
+| Transcribe | batch, `ko-KR`, `ShowSpeakerLabels`, 최대 10명 |
+| Bedrock | `global.anthropic.claude-sonnet-5` (Converse API) |
+| GPU 서버 | g5.xlarge (A10G 22GB) 1대 상주, Qwen3-ASR-1.7B + vLLM |
+| EventBridge | 규칙 4개(업로드, Transcribe 완료, Qwen 전사문 도착, 리퍼 10분) |
+
+| 함수 | 메모리 | 타임아웃 | 역할 |
+|---|---|---|---|
+| `ApiFn` | 512MB | 29s | 단일 API 라우터 (CloudFront origin 타임아웃 아래로) |
+| `IngestFn` | 1024MB | 60s | mvhd 파싱, Transcribe 시작 |
+| `TranscribeCompleteFn` | 1024MB | 120s | 화자별 대화문 생성 |
+| `RefineFn` | 256MB | 60s | GPU 서버에 SSM 명령 전달만 |
+| `SummarizeFn` | 512MB | 900s | Sonnet 보정 + 노트 생성 |
+| `ReaperFn` | 512MB | 300s | 멈춘 미팅 복구 |
+
+### 비용 (59분 회의 1건)
+
+| 항목 | 비용 |
+|---|---|
+| Transcribe batch 58.7분 × $0.006 | $0.352 |
+| Bedrock Sonnet (보정 + 노트) | ~$0.16 |
+| GPU g5.xlarge 전사 약 8분 | ~$0.13 |
+| S3 · Lambda · DynamoDB · CloudFront | 반올림 오차 |
+| **합계** | **약 $0.65** |
+
+**GPU 서버를 켜둔 시간이 실질적인 고정비다.** g5.xlarge는 $1.006/시간이므로 하루 종일이면
+$24다. 쓸 때만 켜는 것을 권한다:
+
+```bash
+aws ec2 stop-instances  --instance-ids <id> --region us-east-1
+aws ec2 start-instances --instance-ids <id> --region us-east-1
+```
+
+정지해도 설치와 모델 캐시는 EBS에 남는다. 서버가 꺼져 있으면 `RefineFn`이 자동으로 Transcribe
+전사문만으로 노트를 만들므로 회의를 잃지 않는다. GPU를 제외한 나머지는 전부 scale-to-zero다.
+
+---
+
+## 측정 결과
+
+### 공개 라벨링셋 (zeroth-korean 200개, CC BY 4.0)
+
+| 순위 | 모델 | CER | 환각(과생성) |
+|---|---|---|---|
+| 1 | **Qwen3-ASR-1.7B** | **3.64%** | 1/200 |
+| 2 | AWS Transcribe | 4.34% | 1/200 |
+| 3 | Whisper large-v3-turbo | 4.43% | 1/200 |
+| 4 | Whisper large-v3 | 10.23% | **17/200** |
+
+한국어는 CER(글자 오류율)로 잰다. 교착어라서 조사가 빠지면 WER은 50% 오류로 잡지만 CER은 3%고,
+띄어쓰기 정답이 여럿이라 WER이 요동친다. OpenAI도 Whisper large-v3 발표 때 한국어만 CER로
+측정했다.
+
+**Whisper large-v3는 후보에서 제외했다** — 정확도 최하, 환각 최다. 오디오에 없는 문장을
+덧붙인다: `…계산이 나옵니다.` **`또 말씀하셔가지고. 아직 익숙지가 않아요.`**
+
+낭독체 데이터셋이므로 회의 음성(자유발화·다화자·영어 차용어)과 조건이 다르다. 아래 실제 회의
+지표를 함께 봐야 한다.
+
+### 실제 회의 (59분, 4화자)
+
+| 지표 | Transcribe | Qwen3-ASR | Whisper turbo |
+|---|---|---|---|
+| 3연속 단어 반복(환각) | 3 | **1** | 92 |
+| 표기 불일치 용어 | 3 | **1** | 3 |
+| 영어 표기율 | 0% | 2% | **22%** |
+
+긴 회의일수록 Whisper 환각이 심해진다. 68분 회의에서 `Q.` × 111회 연속, `네` × 76회 연속이
+나왔다. Qwen은 0건이다.
+
+### Sonnet 보정 후 (같은 59분 회의)
+
+| | Transcribe 원문 | 보정 후 |
+|---|---|---|
+| 글자수 | 24,590 | 24,803 (101% 보존) |
+| 화자 | 4명 | 4명 유지 |
+| 음차 | 배드락 9 / 베드락 2, 람다 11, 셰어드 리스폰서빌리티 | **전부 사라짐** |
+| 영어 표기 | 0 | Bedrock 11, AgentCore 30, Lambda 13, OpenSearch 4, ElastiCache 2, CloudWatch 2 |
+
+Transcribe만 쓰면 같은 단어를 `배드락`과 `베드락`으로 섞어 쓴다. 두 엔진을 대조하면 문맥상 맞는
+쪽을 고르고 영어 원문으로 복원한다.
+
+측정 스크립트: `scripts/stt-compare.py`(회의 녹음 비교), `scripts/stt-bench-cer.py`(공개셋 CER).
+
+---
 
 ## 배포
 
+전제: Node 22, AWS CLI 자격증명, CDK bootstrap 완료.
+
 ```bash
 npm install
-npm run deploy            # web 빌드 후 cdk deploy (predeploy 훅)
-```
+npm run deploy            # web 빌드 → cdk deploy
 
-출력값 `SiteUrl`이 접속 주소다.
-
-### 첫 관리자 만들기
-
-**셀프 가입은 없다.** 켜 두면 인터넷 누구나 가입해 님의 AWS 계정에 전사·LLM 비용을
-발생시킬 수 있다. 대신 관리자가 초대한다.
-
-첫 관리자만 CLI로 만들고, 이후 사용자는 웹의 "사용자 관리"에서 초대하면 된다.
-
-```bash
-POOL=<UserPoolId>
+# 첫 관리자 만들기
+POOL=<UserPoolId 출력값>
 aws cognito-idp admin-create-user --user-pool-id $POOL \
   --username you@example.com \
   --user-attributes Name=email,Value=you@example.com Name=email_verified,Value=true \
-  --temporary-password '<임시비밀번호>'
-
-# 관리자 권한과 소속 팀 부여
+  --temporary-password '<TempPw!23456>'
 aws cognito-idp create-group --user-pool-id $POOL --group-name admins
-aws cognito-idp create-group --user-pool-id $POOL --group-name team-myteam
+aws cognito-idp create-group --user-pool-id $POOL --group-name team-yourteam
 aws cognito-idp admin-add-user-to-group --user-pool-id $POOL \
   --username you@example.com --group-name admins
 aws cognito-idp admin-add-user-to-group --user-pool-id $POOL \
-  --username you@example.com --group-name team-myteam
+  --username you@example.com --group-name team-yourteam
 ```
 
-### 비밀번호 변경
+출력된 `SiteUrl`로 접속한다. 이 상태로 Transcribe만 쓰는 파이프라인이 완전히 동작한다.
 
-로그인 후 `⋯` 메뉴 → **비밀번호 변경**. 현재 비밀번호를 확인한 뒤 바꾼다.
+**GPU 서버(정밀 전사)는 선택이다.** 구성 방법과 그 과정에서 겪은 실패들은
+[docs/INFRASTRUCTURE.md](docs/INFRASTRUCTURE.md)에 정리했다.
 
-Cognito의 셀프서비스 `ChangePassword`는 액세스 토큰에 `aws.cognito.signin.user.admin`
-스코프를 요구한다. 그 스코프는 계정 삭제·속성 수정까지 허용하므로, 토큰이 유출됐을 때
-가능한 일이 넓어진다. 그래서 이 앱은 그 스코프를 요청하지 않고 **서버에서 변경**한다.
-
-대신 현재 비밀번호를 반드시 검증한다. 이 검증이 없으면 ID 토큰만 훔쳐도 계정 주인을
-잠가버릴 수 있다. 검증용으로 앱 클라이언트가 하나 더 있는데(`PasswordCheck`),
-OAuth를 완전히 끈 서버 전용이라 호스티드 UI 로그인에는 쓸 수 없다. 브라우저가 쓰는
-클라이언트에는 password auth가 없다.
-
-비밀번호를 잊었을 때의 복구(이메일 재설정)는 아직 없다. 관리자가 CLI로 재설정한다:
+### 검증
 
 ```bash
-aws cognito-idp admin-set-user-password --user-pool-id <UserPoolId> \
-  --username you@example.com --password '<새 비밀번호>' --permanent
+bash scripts/verify-deployed.sh          # 보안 경계 검사
+python3 scripts/verify-template.py       # 합성된 템플릿 검사
+COGNITO_ID_TOKEN=<admin token> MEETING_ID=<id> \
+  bash scripts/verify-team-isolation.sh  # 팀 격리 (임시 계정 생성·삭제)
 ```
 
-### 팀과 권한
+---
 
-팀은 Cognito 그룹이다(`team-<이름>`). 그룹 정보는 ID 토큰의 `cognito:groups` 클레임에
-실려 오는데, **이 값은 로그인 시점의 스냅샷**이다. 그래서 팀을 새로 배정받아도 토큰이
-갱신되기 전까지는 반영되지 않는다 — 사용자가 로그아웃했다 다시 들어와야 하는 건 알 수
-없는 일이므로, 서버가 Cognito를 직접 다시 읽는다(30초 캐시). 덕분에 팀에서 제외했을 때도
-토큰 만료를 기다리지 않고 30초 안에 접근이 끊긴다.
+## 저장 위치
 
-- **같은 팀에 속한 사람은 서로의 회의·전사문·노트를 모두 본다.** 올린 사람 이름은
-  표시되지만 권한은 팀에서 나온다.
-- 회의마다 **공유 범위가 화면에 표시된다** — `👥 <팀> 팀` 또는 `🔒 나만 보기`. 목록에서도
-  개인 회의에는 자물쇠가 붙는다.
-- **올린 사람과 관리자만** 공유 범위를 바꿀 수 있다(배지 옆 "공유 범위 변경"). 자기가 속한
-  팀으로만 공유할 수 있어서, 보이지 않는 팀으로 회의를 넘겨 잃어버리는 일은 없다.
-- **한 회의를 여러 팀에 공유할 수 있다.** 같은 리뷰가 두 팀에 모두 필요한 경우가 있고, 복사해
-  두면 노트가 갈라진다. 회의를 복제하지 않고 팀별 포인터 항목 하나만 추가하므로, 편집할
-  레코드는 언제나 하나다. "나만 보기"는 팀 공유와 함께 고를 수 없다.
-- 팀이 없는 사용자는 자기만의 암묵적 개인 팀(`personal-<sub>`)을 갖는다. 공유가 아니라
-  비공유가 기본값이라는 뜻이다.
-- 한 사람이 여러 팀에 속할 수 있고, 캘린더에는 모든 소속 팀의 회의가 합쳐 보인다.
-  새 회의는 첫 번째 팀에 올라간다.
-- `admins` 그룹만 "사용자 관리" 화면과 `/api/admin/*` 를 쓸 수 있다.
+| 데이터 | 위치 |
+|---|---|
+| 오디오 원본 | S3 `uploads/<meetingId>/` |
+| Transcribe 원시 출력 | S3 `raw-transcripts/` (30일 후 자동 삭제) |
+| 화자별 대화문 | S3 `transcripts/<meetingId>/dialogue.{json,md}` |
+| Qwen 전사문 | S3 `qwen-transcripts/<meetingId>.txt` |
+| 보정 전사문 | S3 `transcripts/<meetingId>/reconciled.{json,md}` |
+| 노트 | S3 `notes/<meetingId>/note.md` |
+| 메타데이터·상태 | DynamoDB (본문 없음, 키와 500자 프리뷰만) |
+| 업로드 전 녹음 | 브라우저 IndexedDB (업로드 확인 후 삭제) |
 
-**사용자 초대**는 웹의 "사용자 관리"에서 이메일과 팀을 입력하면 된다. Cognito가 임시
-비밀번호가 담긴 메일을 직접 보내므로 메일 서버를 붙일 필요가 없다. 없는 팀 이름을 적으면
-팀이 생성된다.
+버킷은 퍼블릭 차단이고 presigned GET도 쓰지 않는다. 모든 읽기가 API Lambda를 거치며 거기서 팀
+권한을 확인한다.
 
-> Cognito 기본 발신자는 **하루 약 50통**으로 제한된다. 초대용으로는 충분하지만 그
-> 이상이 필요하면 SES를 연결해야 한다.
+**노트에 버전 관리가 없다.** 저장하면 이전 내용을 덮어쓰고 버킷 버저닝도 꺼져 있어 되돌릴 수
+없다. 필요하면 버저닝을 켜두는 편이 좋다(노트는 KB 단위라 비용은 거의 없다).
 
-## 사용
+---
 
-**녹음**: "● 녹음 시작"을 누르면 마이크로 녹음한다. 일시정지·계속을 지원하고, 정지하면
-바로 업로드되어 전사가 시작된다. 시작 시각은 녹음이 실제로 시작된 순간을 그대로 쓴다.
+## 알려진 제약
 
-녹음 데이터는 **5초마다 브라우저의 IndexedDB에 기록**된다. 인터넷이 끊기거나 탭이 닫혀도
-오디오는 남아 있고, 다시 접속하면 상단에 "업로드되지 않은 녹음"으로 나타나 **업로드 재시도 ·
-파일로 저장 · 삭제**를 선택할 수 있다. 로컬 사본은 업로드가 확인된 뒤에만 지워진다.
+- **아이폰 녹음은 화면을 켜둬야 한다.** iOS는 브라우저 탭이 백그라운드로 가면 녹음을 중단시킨다.
+  긴 회의는 데스크톱이 안전하다.
+- **브라우저·프로필마다 로컬 녹음이 따로다.** Chrome에서 녹음한 것은 Safari에서 보이지 않는다.
+  "브라우저 데이터 삭제"는 업로드 전 녹음을 지운다.
+- **화자 분리는 Transcribe에만 의존한다.** Qwen은 화자 구분을 못 하고(`--diarize`는 pyannote에
+  위임하며 Hugging Face 토큰이 필요), 오픈소스 화자분리 상위 모델(DiariZen, Sortformer)은
+  비상업 라이선스다.
+- **Bedrock 과부하 시 노트 생성이 실패할 수 있다.** `ServiceUnavailableException`은 재시도하지만
+  모델이 장시간 불안정하면 미팅이 `FAILED`가 된다. UI의 「노트 재생성」으로 다시 시도한다.
+- **관리자는 팀 배정을 바꿀 수 있으므로 사실상 모든 팀 노트를 볼 수 있다.** 다만 "나만 보기"
+  노트는 관리자도 볼 수 없다(검증 완료).
 
-**업로드**: 파일을 끌어다 놓거나 선택하면 **회의 시작 일시**(분 단위)를 입력받는다.
-회의명과 참석자는 선택 사항이다 — 회의명을 비우면 전사 후 자동 생성되고, 참석자를 넣으면
-화자 라벨(spk_0 등)을 실제 이름으로 추정하는 데 쓰인다.
+---
 
-길이는 파일에서 읽어 종료 시각을 계산한다. 아이폰 음성 메모처럼 녹음 시각이 컨테이너에
-들어 있으면(mvhd) 그 값을 우선한다 — 파일 mtime은 복사 시각이라 신뢰할 수 없다(샘플
-파일에서 4일 차이가 났다).
+## 라이선스
 
-일정을 클릭하면 노트·전사문을 보고, 제목·시각·참석자를 편집하거나 노트를 재생성할 수
-있다. **노트 수정**을 누르면 마크다운 원문을 직접 고칠 수 있다. 손으로 고친 노트는
-"직접 수정됨"으로 표시되고, 노트 재생성으로 덮어쓰기 전에 확인을 받는다. 직접 지정한 제목은 노트를 재생성해도 유지된다. **캘린더 접기**를 누르면 캘린더가 목록으로
-줄어들고 노트·전사문이 넓게 표시된다(선택은 기억된다).
-
-노트와 전사문은 모두 **마크다운**이다. 전사문은 제목·일시·화자 수 머리말과 화자별 굵은 라벨,
-타임스탬프 코드 스팬을 갖는 문서 형태이며, "복사"로 원문을 그대로 가져다 쓸 수 있다.
-
-### CLI
-
-```bash
-python3 -m venv .venv && .venv/bin/pip install pycognito
-export COGNITO_USERNAME=you@example.com COGNITO_PASSWORD=...
-export COGNITO_ID_TOKEN=$(.venv/bin/python scripts/get-token.py)
-
-scripts/upload-recording.sh "New Recording 4.m4a"
-scripts/watch-meeting.sh <meetingId>
-```
-
-## UI 확인
-
-화면은 **눈으로 확인하고 고친다.** 타입 체크와 테스트가 통과해도 쓸 만한 화면이라는 뜻은
-아니다 — 초기 버전은 첫 화면의 90%가 빈 새벽 시간대였고 회의가 한 건도 보이지 않았다.
-
-```bash
-export COGNITO_ID_TOKEN=$(...)   # /tmp/idtok 에 저장
-node scripts/shoot.mjs           # 주요 화면을 /tmp/shots 에 캡처
-```
-
-레이아웃 원칙:
-
-- **노트가 주역이다.** 기본 화면은 가장 최근 회의의 노트이고, 아무것도 클릭하지 않아도
-  방금 끝난 회의가 열린다. 목록이 그 옆에서 탐색을 담당한다.
-- **캘린더는 보조**다. 날짜로 찾을 때만 펼치고, 열 때는 오늘이 아니라 **가장 최근 회의가
-  있는 주**로 이동한다. 시간 격자는 첫 회의 시각(없으면 오전 8시)으로 스크롤한다.
-- **녹음만 강조한다.** 사용자 관리·로그아웃은 `⋯` 메뉴 뒤로 보낸다.
-- 그리드 트랙에는 `minmax(0, ...)`를 쓴다. 없으면 긴 제목이 트랙을 넓혀 페이지 전체가
-  가로로 넘친다.
-
-## 검증
-
-```bash
-npx cdk synth --quiet && python3 scripts/verify-template.py   # 템플릿 보안 설정
-COGNITO_ID_TOKEN=$(...) scripts/verify-deployed.sh            # 실제 배포 접근 통제
-
-npx tsx web/test/time.manual.ts                               # KST 날짜/뷰 범위 계산
-scripts/verify-team-isolation.sh                              # 팀 격리·권한 경계
-
-# 브라우저 측 로직은 번들 후 실행한다 (tsx는 JSX/IndexedDB 설정이 번거롭다)
-npx esbuild web/test/recordingStore.manual.ts --bundle --platform=node \
-  --format=cjs --outfile=web/test/.store-test.cjs && node web/test/.store-test.cjs
-npx esbuild web/test/markdown.manual.tsx --bundle --platform=node --jsx=automatic \
-  --format=cjs --outfile=web/test/.md-test.cjs && node web/test/.md-test.cjs
-npx tsx api/test/mvhd.manual.ts "New Recording 4.m4a"         # 녹음 시각 추출
-npx tsx api/test/diarize.manual.ts <transcribe-output.json>   # 화자분리 변환
-```
-
-## 비용
-
-59분 회의 1건당 약 **$0.43** (Transcribe $0.35 + Bedrock 약 $0.08). 유휴 시 월
-$0.10 미만이며 전부 scale-to-zero다. 로그는 14일 후 만료된다.
-
-## 알아둘 것
-
-구현 중 실제로 부딪힌 것들이다. 코드 주석에도 이유를 남겨 두었다.
-
-- **인증 토큰은 `Authorization`이 아니라 `X-Id-Token`으로 보낸다.** CloudFront OAC가
-  origin 요청에 직접 서명하면서 뷰어의 `Authorization` 헤더를 덮어쓴다. `no-override`도
-  대안이 아니다(서명을 멈춰 AWS_IAM URL이 403).
-- **본문이 있는 요청은 `x-amz-content-sha256`(본문의 SHA-256)이 필요하다.** Lambda
-  함수 URL은 unsigned payload를 거부한다. 본문 없는 POST/PATCH/DELETE도 빈 문자열의
-  해시를 보내야 한다.
-- **CloudFront에 `errorResponses`를 설정하면 안 된다.** 배포 전역에 적용되어 진짜 API
-  401/403까지 200 HTML로 바꿔 버린다.
-- **`lambda:InvokeFunctionUrl`만으로는 부족하다.** `lambda:InvokeFunction` 권한도 함께
-  줘야 한다(CDK는 전자만 자동 추가한다). 없으면 서명은 맞는데 403이 난다.
-- **`global.` Bedrock 프로파일은 프로파일 ARN과 리전 와일드카드 FM ARN 둘 다** 필요하다.
-- **Sonnet 5는 `temperature`를 거부한다**(deprecated). 보내면 호출 전체가 실패한다.
-- **노트 출력 토큰 한도를 넉넉히 잡아야 한다.** 4096이면 1시간 회의 노트가 문장 중간에서
-  잘리는데, 겉보기로는 정상 완료처럼 보인다. 지금은 16k로 잡고, 잘리면 map-reduce로
-  전환하며 잘림 자체를 에러로 처리한다.
-- **Transcribe `MediaFormat`을 하드코딩하면 안 된다.** 브라우저 녹음은 Chrome·Firefox가
-  `webm`, Safari가 `mp4`를 내놓는다. `m4a`로 고정하면 모든 브라우저 녹음이 Transcribe
-  호출에서 실패한다. 업로드의 MIME 타입에서 도출한다.
-- **`datetime-local` 값을 `toISOString().slice(0,16)`으로 만들면 9시간 틀린다.**
-  입력은 서울 벽시계 시각이므로 오프셋을 명시해 파싱해야 한다.
-- **녹음 청크를 메모리 배열에만 두면 안 된다.** 세션이 끊기거나 탭이 닫히면 회의가 통째로
-  사라지고 흔적조차 남지 않는다. 도착하는 즉시 IndexedDB에 쓰고, 업로드가 확인된 뒤에만
-  지운다. 업로드 실패도 삭제 사유가 아니다.
-- **마크다운을 `dangerouslySetInnerHTML`로 렌더하지 않는다.** 전사문에는 발화자가 말한
-  내용이 그대로 들어가므로, React 엘리먼트로만 만들어 주입 자체를 불가능하게 한다.
-- **팀 밖의 회의는 403이 아니라 404로 답한다.** 403은 "그 ID가 존재한다"는 정보를
-  흘리기 때문이다.
-- CloudFront와 Cognito Hosted UI 도메인은 공개 resolvable이다. 여기서 "퍼블릭 차단"은
-  *퍼블릭 S3 없음 + 미인증 API 없음*을 뜻하고, URL이 추측 불가하다는 뜻이 아니다.
-  정적 셸만 익명으로 받을 수 있고 데이터는 전부 토큰이 필요하다.
-
-### 브라우저 녹음 제약
-
-- 마이크 접근은 HTTPS(또는 localhost)에서만 허용된다. CloudFront 경유라 문제없다.
-- **탭에서 들리는 소리는 녹음되지 않는다.** 마이크 입력만 담기므로, 화상회의는 스피커로
-  들으며 녹음하거나 회의 도구 자체의 녹음 기능을 쓰고 그 파일을 업로드해야 한다.
-- 녹음 중 탭을 닫으면 경고가 뜨고, 이미 기록된 오디오는 IndexedDB에 남아 다시 접속했을 때
-  복구된다. 최악의 손실은 마지막 5초 구간이다.
-- 로컬 보관분은 브라우저 저장소에 있으므로 **사이트 데이터를 지우면 함께 사라진다.** 오래
-  두지 말고 업로드하거나 "파일로 저장"으로 내려두는 편이 안전하다.
+MIT

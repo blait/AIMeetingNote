@@ -197,10 +197,36 @@ export class MeetingSttStack extends cdk.Stack {
       environment: commonEnv,
     });
 
+    /**
+     * Launches the GPU worker that re-transcribes with Qwen3-ASR.
+     *
+     * Only starts an instance and returns — the transcription itself happens on
+     * EC2, so this stays a short-lived function. Every worker setting is optional:
+     * with no AMI configured it invokes summarization directly, which keeps the
+     * whole second-engine feature switchable without a code change.
+     */
+    const refineFn = makeFn('RefineFn', 'refine', {
+      memorySize: 256,
+      timeout: Duration.minutes(1),
+      environment: {
+        ...commonEnv,
+        SUMMARIZE_FUNCTION_NAME: summarizeFn.functionName,
+        // Names the long-lived GPU instance to dispatch to. The instance is not
+        // created by this stack: it holds a warm vLLM install and a 4.5 GB model
+        // cache, which is exactly the state CloudFormation should not be recycling.
+        // Setting this empty disables the second engine.
+        QWEN_SERVER_TAG: process.env.QWEN_SERVER_TAG ?? 'meeting-stt-qwen-server',
+      },
+    });
+
     const transcribeCompleteFn = makeFn('TranscribeCompleteFn', 'transcribe-complete', {
       memorySize: 1024,
       timeout: Duration.minutes(2),
-      environment: { ...commonEnv, SUMMARIZE_FUNCTION_NAME: summarizeFn.functionName },
+      environment: {
+        ...commonEnv,
+        SUMMARIZE_FUNCTION_NAME: summarizeFn.functionName,
+        REFINE_FUNCTION_NAME: refineFn.functionName,
+      },
     });
 
     const ingestFn = makeFn('IngestFn', 'ingest', {
@@ -429,6 +455,69 @@ export class MeetingSttStack extends cdk.Stack {
     summarizeFn.grantInvoke(apiFn);
     summarizeFn.grantInvoke(reaperFn);
 
+    // ------------------------------------------------- second engine (optional)
+    table.grantReadWriteData(refineFn);
+    summarizeFn.grantInvoke(refineFn);
+    refineFn.grantInvoke(transcribeCompleteFn);
+    // Summarize reads the worker's output; the API serves it back as the transcript.
+    dataBucket.grantRead(summarizeFn, 'qwen-transcripts/*');
+    // The reconciled transcript is written by summarize and read by the API.
+    dataBucket.grantWrite(summarizeFn, 'transcripts/*');
+
+    /**
+     * Dispatch permissions for the transcription server.
+     *
+     * `ssm:SendCommand` is scoped by instance tag, so this role can only run commands
+     * on the GPU server and not on anything else in the account. `DescribeInstances`
+     * has no resource-level scoping in EC2, but it is read-only.
+     */
+    refineFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['ec2:DescribeInstances'],
+        resources: ['*'],
+      }),
+    );
+    refineFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['ssm:SendCommand'],
+        resources: [`arn:aws:ec2:${this.region}:${this.account}:instance/*`],
+        conditions: {
+          StringEquals: { 'ssm:resourceTag/Name': 'meeting-stt-qwen-server' },
+        },
+      }),
+    );
+    refineFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: ['ssm:SendCommand'],
+        // The document itself is an AWS-owned resource that SendCommand also needs.
+        resources: [`arn:aws:ssm:${this.region}::document/AWS-RunShellScript`],
+      }),
+    );
+
+    /**
+     * The role the GPU server runs as.
+     *
+     * Attached to the long-lived instance by its instance profile, so the transcription
+     * command inherits exactly two S3 permissions: read the audio it was told to
+     * transcribe, and write its transcript and log. It needs nothing else — the
+     * command arrives over SSM and the result leaves through S3.
+     *
+     * `ssm:UpdateInstanceInformation` and friends come from the managed policy below,
+     * which is what lets the SSM agent register the instance at all.
+     */
+    const workerRole = new iam.Role(this, 'QwenWorkerRole', {
+      assumedBy: new iam.ServicePrincipal('ec2.amazonaws.com'),
+      description: 'Qwen transcription server: reads audio, writes transcripts',
+      managedPolicies: [
+        iam.ManagedPolicy.fromAwsManagedPolicyName('AmazonSSMManagedInstanceCore'),
+      ],
+    });
+    dataBucket.grantRead(workerRole, 'uploads/*');
+    dataBucket.grantWrite(workerRole, 'qwen-transcripts/*');
+    new iam.CfnInstanceProfile(this, 'QwenWorkerProfile', {
+      roles: [workerRole.roleName],
+    });
+
     // -------------------------------------------------------------- pipeline
     new events.Rule(this, 'UploadRule', {
       description: 'New audio under uploads/ starts the pipeline',
@@ -451,6 +540,41 @@ export class MeetingSttStack extends cdk.Stack {
         detail: { TranscriptionJobStatus: ['COMPLETED', 'FAILED'] },
       },
       targets: [new targets.LambdaFunction(transcribeCompleteFn, { retryAttempts: 2 })],
+    });
+
+    /**
+     * The GPU worker's upload is the signal that the second transcript is ready.
+     *
+     * Using the object-created event rather than having the worker call back means
+     * a worker that dies after uploading still advances the pipeline, and the
+     * worker needs no permission beyond writing its own prefix.
+     */
+    new events.Rule(this, 'QwenTranscriptRule', {
+      description: 'Second-engine transcript arrival triggers note generation',
+      eventPattern: {
+        source: ['aws.s3'],
+        detailType: ['Object Created'],
+        detail: {
+          bucket: { name: [dataBucket.bucketName] },
+          // A wildcard, not `prefix` plus `suffix`: an array of matchers in EventBridge
+          // is OR, so listing both would fire on either. The server uploads a `.log`
+          // beside the transcript, and matching the prefix alone invoked summarization
+          // a second time with the log's key in place of a meeting id.
+          object: { key: [{ wildcard: 'qwen-transcripts/*.txt' }] },
+        },
+      },
+      targets: [
+        new targets.LambdaFunction(summarizeFn, {
+          retryAttempts: 2,
+          // The key is `qwen-transcripts/<meetingId>.txt`; summarize expects
+          // `{ meetingId }`, so the id is lifted out of the key here rather than
+          // teaching the handler about S3 event shapes.
+          event: events.RuleTargetInput.fromObject({
+            meetingId: events.EventField.fromPath('$.detail.object.key'),
+            fromQwenUpload: true,
+          }),
+        }),
+      ],
     });
 
     // Compensates for the best-effort delivery of Transcribe state-change events.

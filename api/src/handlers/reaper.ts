@@ -5,13 +5,24 @@
  * would otherwise leave a meeting reading TRANSCRIBING forever. This is a
  * required part of the design, not defensive garnish.
  */
+import { InvokeCommand, LambdaClient } from '@aws-sdk/client-lambda';
 import { listAllMeetings, listTeams, updateMeeting } from '../lib/ddb';
 import { getJob } from './transcribe-client';
 import { processCompletedJob } from './transcribe-complete';
 
+const lambda = new LambdaClient({});
+const SUMMARIZE_FN = process.env.SUMMARIZE_FUNCTION_NAME!;
+
 /** A 59-minute file transcribes in well under this; beyond it, something is wrong. */
 const TRANSCRIBE_DEADLINE_MS = 60 * 60 * 1000;
 const SUMMARIZE_DEADLINE_MS = 20 * 60 * 1000;
+/**
+ * How long to wait for the GPU worker.
+ *
+ * The worker kills itself at 60 minutes, so this sits above that: past it, no
+ * transcript is coming and the meeting proceeds without one.
+ */
+const REFINE_DEADLINE_MS = 70 * 60 * 1000;
 
 export const handler = async (): Promise<{ reconciled: number }> => {
   const teams = await listTeams();
@@ -62,6 +73,32 @@ async function reapTeam(teamId: string): Promise<number> {
       } else {
         console.log(`Job ${m.jobName} is still ${job.status} after ${Math.round(age / 60000)}m`);
       }
+    }
+
+    /**
+     * A GPU worker that never delivered.
+     *
+     * Spot capacity can vanish, an instance can fail to boot, transcription can
+     * hang. None of that should cost the meeting: Transcribe's transcript is
+     * already in hand, so drop the second engine and summarize from one source.
+     * `qwenTextKey` is cleared so summarize does not wait on a file that will
+     * never arrive.
+     */
+    if (m.status === 'REFINING' && age > REFINE_DEADLINE_MS) {
+      console.warn(`Refine timed out for ${m.meetingId}; summarizing from Transcribe alone`);
+      await updateMeeting(m.meetingId, {
+        status: 'SUMMARIZING',
+        qwenTextKey: undefined,
+      });
+      await lambda.send(
+        new InvokeCommand({
+          FunctionName: SUMMARIZE_FN,
+          InvocationType: 'Event',
+          Payload: Buffer.from(JSON.stringify({ meetingId: m.meetingId })),
+        }),
+      );
+      reconciled++;
+      continue;
     }
 
     if (m.status === 'SUMMARIZING' && age > SUMMARIZE_DEADLINE_MS) {

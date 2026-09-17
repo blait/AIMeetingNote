@@ -194,6 +194,7 @@ export const handler = async (event: FunctionUrlEvent): Promise<Reply> => {
       if (method === 'GET' && !sub) return json(200, meeting);
       if (method === 'DELETE' && !sub) return await deleteRoute(meeting);
       if (method === 'GET' && sub === '/transcript') return await transcriptRoute(meeting);
+      if (method === 'GET' && sub === '/turns') return await turnsRoute(meeting);
       if (method === 'GET' && sub === '/note') return await noteRoute(meeting);
       if (method === 'PUT' && sub === '/note') return await saveNoteRoute(meeting, event);
       if (method === 'PATCH' && !sub) return await patchRoute(caller, meeting, event);
@@ -381,6 +382,29 @@ async function transcriptRoute(meeting: MeetingItem): Promise<Reply> {
   if (!meeting.dialogueTextKey) throw new NotFound('Transcript not ready');
   // Markdown, same as the note, so both render identically in the UI.
   return text(200, await getText(meeting.dialogueTextKey), 'text/markdown; charset=utf-8');
+}
+
+/**
+ * Speaker turns as data, for the chat-bubble view.
+ *
+ * The markdown route above cannot serve this: bubbles need each turn separately to
+ * group consecutive ones and colour by speaker, and re-parsing rendered markdown on
+ * the client would be a second, weaker parser of our own output.
+ *
+ * Prefers the reconciled turns — the model's corrected wording — and falls back to
+ * the raw Transcribe turns, which is what exists for meetings processed before the
+ * second engine, or when reconciling failed.
+ */
+async function turnsRoute(meeting: MeetingItem): Promise<Reply> {
+  const key = meeting.reconciledKey ?? meeting.dialogueKey;
+  if (!key) throw new NotFound('Transcript not ready');
+  const { turns } = await getJson<{ turns: DialogueTurn[] }>(key);
+  return json(200, {
+    turns,
+    speakerMap: meeting.speakerMap ?? {},
+    /** Lets the UI say whether the text was corrected or is the raw engine output. */
+    refined: Boolean(meeting.reconciledKey),
+  });
 }
 
 async function noteRoute(meeting: MeetingItem): Promise<Reply> {
