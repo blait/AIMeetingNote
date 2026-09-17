@@ -701,6 +701,30 @@ h3 { font-size: 13px; margin: 0; text-transform: uppercase; letter-spacing: 0.05
 .alert.error > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 
 
+/* ---- editable title ----
+   Looks like a heading until hovered, so the panel does not read as a form. */
+.title-editable { cursor: text; border-radius: var(--radius-sm); }
+.title-editable:hover {
+  background: var(--surface-2);
+  /* Negative margin keeps the text from shifting when the padding appears. */
+  box-shadow: 0 0 0 6px var(--surface-2);
+}
+.title-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  /* Matches `h2` (17px, -0.01em) so the line does not jump when it appears. */
+  font-size: 17px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  font-family: inherit;
+  color: var(--text);
+  padding: 2px 8px;
+  background: var(--surface);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+}
+.title-input:focus { outline: none; }
+
 /* ---- pipeline progress ----
    Stage-based, not percentage-based: none of the services report a completion
    fraction, so a percentage would be invented. */
