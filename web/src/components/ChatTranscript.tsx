@@ -23,6 +23,8 @@ interface Props {
   speakerMap: Record<string, string>;
   /** Whether the text was reconciled from two engines or is one engine's raw output. */
   refined: boolean;
+  /** Raw because the GPU engine failed — said out loud so a broken server gets noticed. */
+  refineFailed?: boolean;
 }
 
 /** Distinct colours per speaker, in assignment order. */
@@ -62,7 +64,7 @@ function groupTurns(turns: Turn[]): Array<{ speaker: string; startSec: number; t
   return groups;
 }
 
-export function ChatTranscript({ turns, speakerMap, refined }: Props) {
+export function ChatTranscript({ turns, speakerMap, refined, refineFailed }: Props) {
   const { groups, colours, primary } = useMemo(() => {
     const grouped = groupTurns(turns);
 
@@ -89,7 +91,9 @@ export function ChatTranscript({ turns, speakerMap, refined }: Props) {
       <div className="chat-note muted small">
         {refined
           ? '두 개의 음성인식 결과를 대조해 보정한 전사문입니다.'
-          : '음성인식 원문입니다. 보정 전이라 오타가 있을 수 있습니다.'}
+          : refineFailed
+            ? '정밀 전사(GPU 서버)가 실패해 음성인식 원문을 표시합니다. 오타가 있을 수 있습니다.'
+            : '음성인식 원문입니다. 보정 전이라 오타가 있을 수 있습니다.'}
       </div>
 
       {groups.map((g, i) => {

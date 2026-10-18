@@ -1,12 +1,12 @@
 /**
- * Sends a meeting to the GPU server for a second, more accurate transcription.
+ * Sends a meeting to the GPU server for speaker-attributed transcription by NVIDIA
+ * Nemotron 3.5 ASR paired with Nemotron 3 Diarization.
  *
- * Why a second engine at all: measured on a public labelled Korean set,
- * Qwen3-ASR-1.7B scored 3.64% CER against Transcribe's 4.34%, and on our own
- * 23-minute meeting it produced text where every AWS term came back in English
- * (`Bedrock`, `CloudWatch`, `X-Ray`) instead of transliterated. Transcribe still does
- * the speaker diarization — Qwen cannot, its `--diarize` flag delegates to pyannote,
- * which is gated behind a Hugging Face token.
+ * The GPU engine supplies the transcript's words, speakers and times; Transcribe,
+ * which has already run, becomes the cross-check the corrector compares against and
+ * the fallback when this step produces nothing. It replaced Qwen3-ASR, which gave
+ * words only and left the speakers to Transcribe. Both engines' measurements on the
+ * same Korean data are in the README.
  *
  * Why a long-lived instance rather than one per meeting: the first version launched a
  * fresh instance each time and installed vLLM, pulled the 4.5 GB model, and compiled
@@ -55,6 +55,7 @@ function command(
   audioKey: string,
   outKey: string,
   logKey: string,
+  failKey: string,
 ): string {
   // The script is built as a plain string and shipped base64-encoded, because it has
   // to survive two layers of interpretation that both wanted to rewrite it:
@@ -84,13 +85,22 @@ function command(
     'unset AWS_SHARED_CREDENTIALS_FILE',
     'export AWS_DEFAULT_REGION=${AWS_DEFAULT_REGION:-us-east-1}',
     `upload_log() { aws s3 cp --no-progress $D/run.log "s3://${DATA_BUCKET}/${logKey}" || true; }`,
+    // A failed run says so at once. Without this marker nothing reported the failure
+    // and every meeting waited out the reaper's 70-minute deadline — for thirteen days
+    // while the GPU driver was missing, every meeting took 72 to 78 minutes.
+    `fail_marker() { { echo "exit $1"; tail -5 $D/run.log; } > $D/failed; aws s3 cp --no-progress $D/failed "s3://${DATA_BUCKET}/${failKey}" || true; }`,
     // Cleaning the directory frees the audio, which is the bulk of the disk use, but
     // only after the log is safely in S3.
-    'cleanup() { upload_log; rm -rf $D/audio $D/audio.wav $D/chunk*.wav; }',
+    'cleanup() { rc=$?; upload_log; [ $rc -eq 0 ] || fail_marker $rc; rm -rf $D/audio $D/audio.wav $D/chunk*.wav $D/failed; }',
     'trap cleanup EXIT',
-    // One GPU, one job. Without this the second concurrent run failed in vLLM engine
+    // Before the lock, so a broken driver fails in a second rather than after waiting
+    // behind other meetings. A kernel update once booted the server without its NVIDIA
+    // module, and vLLM only reported "Device string must not be empty" two minutes in.
+    'nvidia-smi -L >/dev/null 2>&1 || { echo "GPU driver not loaded (nvidia-smi failed)"; exit 16; }',
+    // One GPU, one job. Without this the second concurrent run failed in engine
     // startup ("Engine core initialization failed") because the first already held the
-    // memory it was profiling against. flock queues instead of failing.
+    // memory it was profiling against. flock queues instead of failing. Evaluation runs
+    // on the server take the same lock.
     'exec 9>/opt/work/gpu.lock',
     'flock 9 || exit 10',
     `aws s3 cp --no-progress "s3://${DATA_BUCKET}/${audioKey}" $D/audio || exit 11`,
@@ -101,12 +111,13 @@ function command(
     // avoids it, but belt and braces: any future command that reads stdin would hit
     // the same trap.
     'ffmpeg -nostdin -v error -y -i $D/audio -ar 16000 -ac 1 -c:a pcm_s16le $D/audio.wav || exit 12',
-    '/opt/qwen/bin/python /opt/qwen/run.py $D/audio.wav $D/out.txt || exit 13',
-    // Only upload a non-empty result: an empty file would read as "the meeting was
-    // silent" rather than "the run failed", and the note would be written from it.
-    'if [ -s $D/out.txt ]; then',
-    `  aws s3 cp --no-progress $D/out.txt "s3://${DATA_BUCKET}/${outKey}" || exit 14`,
-    '  echo "uploaded $(wc -c < $D/out.txt) bytes"',
+    // gpu/nemotron_run.py, installed as /opt/nemotron/run.py in its own NeMo venv.
+    '/opt/nemo-speech/.venv/bin/python /opt/nemotron/run.py $D/audio.wav $D/out.json || exit 13',
+    // Only upload a result with turns in it: an empty one would read as "the meeting
+    // was silent" rather than "the run failed", and the note would be written from it.
+    'if grep -q \'"speaker"\' $D/out.json 2>/dev/null; then',
+    `  aws s3 cp --no-progress $D/out.json "s3://${DATA_BUCKET}/${outKey}" || exit 14`,
+    '  echo "uploaded $(wc -c < $D/out.json) bytes"',
     'else',
     '  echo "transcript empty"',
     '  exit 15',
@@ -147,10 +158,15 @@ export const handler = async (event: RefineEvent): Promise<void> => {
     return;
   }
 
-  const outKey = `qwen-transcripts/${meetingId}.txt`;
+  // The `qwen-transcripts/` prefix outlived the engine it is named for. It stays
+  // because the worker's write grant, the summarizer's read grant and the arrival
+  // rule are all scoped to it, and earlier meetings' keys point into it.
+  const outKey = `qwen-transcripts/${meetingId}.turns.json`;
   // The server uploads its own log here, so a failed run leaves a diagnosis behind
   // rather than silence.
   const logKey = `qwen-transcripts/${meetingId}.log`;
+  // Written only on failure; its arrival triggers summarize without waiting.
+  const failKey = `qwen-transcripts/${meetingId}.failed`;
 
   if (!SERVER_TAG) {
     console.warn('Second engine disabled; summarizing from Transcribe alone');
@@ -167,7 +183,7 @@ export const handler = async (event: RefineEvent): Promise<void> => {
       return;
     }
 
-    await updateMeeting(meetingId, { status: 'REFINING' });
+    await updateMeeting(meetingId, { status: 'REFINING', refineFailure: undefined });
     const res = await ssm.send(
       new SendCommandCommand({
         InstanceIds: [instanceId],
@@ -175,9 +191,9 @@ export const handler = async (event: RefineEvent): Promise<void> => {
         // Generous: covers a queue behind another meeting plus the transcription.
         TimeoutSeconds: 3600,
         Parameters: {
-          commands: [command(meetingId, meeting.audioKey, outKey, logKey)],
+          commands: [command(meetingId, meeting.audioKey, outKey, logKey, failKey)],
         },
-        Comment: `qwen transcribe ${meetingId}`.slice(0, 100),
+        Comment: `nemotron transcribe ${meetingId}`.slice(0, 100),
       }),
     );
     console.log(
@@ -185,12 +201,12 @@ export const handler = async (event: RefineEvent): Promise<void> => {
     );
 
     // Recorded before the run finishes. `summarize` treats an unreadable key as "no
-    // second transcript", so this is safe and lets the reaper know what to expect.
-    await updateMeeting(meetingId, { qwenTextKey: outKey });
+    // GPU transcript", so this is safe and lets the reaper know what to expect.
+    await updateMeeting(meetingId, { gpuTurnsKey: outKey });
   } catch (err) {
     // A dispatch failure must not cost the meeting.
     console.error(`Refine dispatch failed: ${(err as Error).message}`);
-    await updateMeeting(meetingId, { qwenTextKey: undefined });
+    await updateMeeting(meetingId, { gpuTurnsKey: undefined });
     await invokeSummarize(meetingId);
   }
 };

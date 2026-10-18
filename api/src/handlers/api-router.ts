@@ -404,6 +404,8 @@ async function turnsRoute(meeting: MeetingItem): Promise<Reply> {
     speakerMap: meeting.speakerMap ?? {},
     /** Lets the UI say whether the text was corrected or is the raw engine output. */
     refined: Boolean(meeting.reconciledKey),
+    /** Raw because the second engine failed, not because it was switched off. */
+    refineFailed: !meeting.reconciledKey && Boolean(meeting.refineFailure),
   });
 }
 

@@ -3,9 +3,9 @@
 회의 녹음을 전사해 한국어 미팅노트로 정리하는 웹 도구. AWS 서버리스로 동작하고, 퍼블릭
 엔드포인트는 CloudFront 하나뿐이다.
 
-두 개의 음성인식 엔진을 함께 돌리는 것이 이 프로젝트의 핵심이다 — Amazon Transcribe가 화자를
-구분하고, Qwen3-ASR이 단어를 더 정확하게 받아쓰고, Claude Sonnet이 둘을 대조해 보정한 전사문과
-노트를 만든다.
+두 개의 음성인식 엔진을 함께 돌리는 것이 이 프로젝트의 핵심이다 — NVIDIA Nemotron(음성 인식 +
+화자 분리)이 화자별 전사문을 만들고, Claude Sonnet이 그것을 Amazon Transcribe의 전사문과 대조해
+보정한 전사문과 노트를 만든다. GPU 서버가 꺼져 있거나 실패하면 Transcribe만으로 노트를 만든다.
 
 ---
 
@@ -19,7 +19,7 @@
 - 녹음 시각은 파일 내부 메타데이터(mp4 `mvhd`)에서 읽는다. 파일 mtime은 복사 시각이라 쓰지 않는다.
 
 **전사와 노트**
-- 화자 분리(Transcribe, 최대 10명)와 발언 시각.
+- 화자 분리(NVIDIA Nemotron 3 Diarization, 최대 8명)와 발언 시각. GPU 서버 없이는 Transcribe(최대 10명).
 - 두 엔진의 전사문을 Sonnet이 대조해 오인식을 보정한다. 영어 기술 용어를 원문 표기로 복원하는
   것이 실제로 가장 큰 차이다 — 아래 [측정 결과](#측정-결과) 참고.
 - 노트는 `요약 / 논의사항 / 결정사항 / 액션아이템(담당·기한) / 후속 확인 필요` 형식. 제목은
@@ -97,10 +97,10 @@ Cognito Hosted UI (로그인 — AWS 관리 도메인)
           ▼
    TranscribeCompleteFn ── 화자별 대화문 생성 → RefineFn 호출
           ▼
-   RefineFn ── SSM SendCommand → GPU 서버에서 Qwen3-ASR 전사
-          │ S3 → EventBridge (qwen-transcripts/*.txt 도착)
+   RefineFn ── SSM SendCommand → GPU 서버에서 NVIDIA Nemotron 전사 (화자 분리 포함)
+          │ S3 → EventBridge (qwen-transcripts/*.turns.json, 실패 시 *.failed 도착)
           ▼
-   SummarizeFn ── Sonnet 이 두 전사문 대조 → 보정 전사문 + 노트 → DONE
+   SummarizeFn ── Sonnet 이 NVIDIA 전사문을 Transcribe 와 대조해 보정 + 노트 → DONE
 
    ReaperFn (10분 주기) ── 중간에 멈춘 미팅 보정
 ```
@@ -126,8 +126,8 @@ origin 요청에 직접 서명하면서 뷰어의 `Authorization` 헤더를 덮�
 **전사문·노트 본문은 S3에, DynamoDB에는 키와 프리뷰만.** 단어별 타임스탬프가 붙은 diarization
 JSON이 수백 KB로 DynamoDB 400KB 항목 한계를 넘는다.
 
-**GPU는 상주 인스턴스 한 대, SSM으로 작업 전달.** 회의마다 인스턴스를 띄우면 vLLM 설치와 모델
-로딩에 15~20분이 들어 실제 전사(2~3분)보다 준비가 비싸다. 상주 서버는 그 상태를 따뜻하게
+**GPU는 상주 인스턴스 한 대, SSM으로 작업 전달.** 회의마다 인스턴스를 띄우면 엔진 설치와 모델
+로딩에 15~20분이 들어(이전 엔진 vLLM 기준 실측) 실제 전사보다 준비가 비싸다. 상주 서버는 그 상태를 따뜻하게
 유지한다. HTTP 서비스를 띄우지 않은 이유는 인바운드 포트·보안그룹·프로세스 관리가 전부
 불필요해지기 때문이다.
 
@@ -144,8 +144,8 @@ JSON이 수백 KB로 DynamoDB 400KB 항목 한계를 넘는다.
 | Lambda | 6개 · Node 22 · ARM64 · 로그 보존 14일 |
 | Transcribe | batch, `ko-KR`, `ShowSpeakerLabels`, 최대 10명 |
 | Bedrock | `global.anthropic.claude-sonnet-5` (Converse API) |
-| GPU 서버 | g5.xlarge (A10G 22GB) 1대 상주, Qwen3-ASR-1.7B + vLLM |
-| EventBridge | 규칙 4개(업로드, Transcribe 완료, Qwen 전사문 도착, 리퍼 10분) |
+| GPU 서버 | g5.xlarge (A10G 22GB) 1대 상주, NVIDIA Nemotron 3.5 ASR + Nemotron 3 Diarization (NeMo) |
+| EventBridge | 규칙 4개(업로드, Transcribe 완료, GPU 전사문·실패 표식 도착, 리퍼 10분) |
 
 | 함수 | 메모리 | 타임아웃 | 역할 |
 |---|---|---|---|
@@ -162,7 +162,7 @@ JSON이 수백 KB로 DynamoDB 400KB 항목 한계를 넘는다.
 |---|---|
 | Transcribe batch 58.7분 × $0.006 | $0.352 |
 | Bedrock Sonnet (보정 + 노트) | ~$0.16 |
-| GPU g5.xlarge 전사 약 8분 | ~$0.13 |
+| GPU g5.xlarge 전사 약 6분 (결합 파이프라인 실측 346초) | ~$0.10 |
 | S3 · Lambda · DynamoDB · CloudFront | 반올림 오차 |
 | **합계** | **약 $0.65** |
 
@@ -188,7 +188,12 @@ aws ec2 start-instances --instance-ids <id> --region us-east-1
 | 1 | **Qwen3-ASR-1.7B** | **3.64%** | 1/200 |
 | 2 | AWS Transcribe | 4.34% | 1/200 |
 | 3 | Whisper large-v3-turbo | 4.43% | 1/200 |
-| 4 | Whisper large-v3 | 10.23% | **17/200** |
+| 4 | NVIDIA Nemotron 3.5 ASR (0.6B) | 5.02% | 1/200 |
+| 5 | Whisper large-v3 | 10.23% | **17/200** |
+
+Nemotron 3.5 ASR은 모델 카드가 보고하는 설정(ko-KR 프롬프트, 1.12초 청크 — 가장 정확한
+설정)으로 쟀다. 카드의 한국어 수치(FLEURS CER 7.12%)는 데이터셋·정규화가 달라 위 표와
+나란히 놓을 수 없다.
 
 한국어는 CER(글자 오류율)로 잰다. 교착어라서 조사가 빠지면 WER은 50% 오류로 잡지만 CER은 3%고,
 띄어쓰기 정답이 여럿이라 WER이 요동친다. OpenAI도 Whisper large-v3 발표 때 한국어만 CER로
@@ -211,7 +216,7 @@ aws ec2 start-instances --instance-ids <id> --region us-east-1
 긴 회의일수록 Whisper 환각이 심해진다. 68분 회의에서 `Q.` × 111회 연속, `네` × 76회 연속이
 나왔다. Qwen은 0건이다.
 
-### Sonnet 보정 후 (같은 59분 회의)
+### Sonnet 보정 후 (같은 59분 회의, 교체 전 Qwen3-ASR 엔진 기준)
 
 | | Transcribe 원문 | 보정 후 |
 |---|---|---|
@@ -223,7 +228,41 @@ aws ec2 start-instances --instance-ids <id> --region us-east-1
 Transcribe만 쓰면 같은 단어를 `배드락`과 `베드락`으로 섞어 쓴다. 두 엔진을 대조하면 문맥상 맞는
 쪽을 고르고 영어 원문으로 복원한다.
 
-측정 스크립트: `scripts/stt-compare.py`(회의 녹음 비교), `scripts/stt-bench-cer.py`(공개셋 CER).
+### 화자 분리 — NVIDIA Nemotron 3 Diarization과 비교
+
+화자 정답이 있는 한국어 회의 데이터가 공개돼 있지 않아서, zeroth-korean 테스트셋의 화자
+10명으로 2~6명 대화 15개(총 70분)를 합성해 정답 구간과 함께 만들었다. 같은 파일을 두 시스템에
+넣었다.
+
+| | Nemotron 3 Diarization | Transcribe (운영 설정) |
+|---|---|---|
+| DER — 2~4명 대화 9개 | 3.7% | 3.8% |
+| DER — 5~6명 대화 6개 | **10.5%** | 3.8% |
+| DER — 전체 | 6.3% | **3.8%** |
+| 화자 수를 정확히 맞춘 대화 | 11/15 | **14/15** |
+| 화자별 전사 정확도 (cpCER) | 10.9% | **5.3%** |
+
+- DER은 0.25초 collar, 최적 화자 매칭. pyannote.metrics와 대조해 같은 값을 확인했다.
+- Nemotron은 NeMo가 제공하는 후처리 설정 세 가지 중 가장 좋은 것(callhome)의 결과다.
+  후처리 없이는 DER 10.0%였다.
+- cpCER은 텍스트와 화자를 함께 채점한다. Nemotron 쪽은 NVIDIA 가이드의 결합
+  파이프라인(Nemotron 3.5 ASR + Nemotron 3 Diarization) 출력이다. 6명 대화에서 26.6%까지
+  올라간다.
+
+**2~4명까지는 동률, 5명부터 Nemotron이 무너진다.** 합성 대화는 낭독체를 이어 붙인 것이라
+겹침이 없고 화자마다 녹음 환경이 달라, 한 마이크로 녹음한 실제 회의보다 쉬운 조건이다.
+
+이 측정 뒤 정밀 전사 엔진을 Qwen3-ASR에서 NVIDIA 결합 파이프라인으로 교체했다(2026-10). 화자와
+단어가 한 엔진에서 함께 나온다. 단어는 NVIDIA를 기준으로 하되 Transcribe와 다르면 Sonnet이
+문맥에 맞는 쪽을 고르고, NVIDIA가 놓친 발언은 Transcribe에서 되살린다.
+
+실제 회의 3건(23~68분)에는 화자 정답이 없어 정확도 대신 일치도를 봤다. 두 시스템이 모두 한
+사람의 목소리를 들은 구간의 94~96%에서 같은 화자로 판정했다. Nemotron은 회의마다 화자를 한두
+명 더 찾았는데, 모두 발화 시간의 1~3%짜리였다. 진짜 짧게 말한 사람인지 한 화자가 쪼개진
+것인지는 정답 없이 가릴 수 없다.
+
+측정 스크립트: `scripts/stt-compare.py`(회의 녹음 비교), `scripts/stt-bench-cer.py`(공개셋 CER),
+`scripts/nemotron-eval.py` + `scripts/nemotron-score.py`(Nemotron ASR·화자 분리, GPU 서버에서 실행).
 
 ---
 
@@ -272,7 +311,7 @@ COGNITO_ID_TOKEN=<admin token> MEETING_ID=<id> \
 | 오디오 원본 | S3 `uploads/<meetingId>/` |
 | Transcribe 원시 출력 | S3 `raw-transcripts/` (30일 후 자동 삭제) |
 | 화자별 대화문 | S3 `transcripts/<meetingId>/dialogue.{json,md}` |
-| Qwen 전사문 | S3 `qwen-transcripts/<meetingId>.txt` |
+| GPU(NVIDIA) 화자별 전사문 | S3 `qwen-transcripts/<meetingId>.turns.json` (교체 전 Qwen 전사문은 `.txt`) |
 | 보정 전사문 | S3 `transcripts/<meetingId>/reconciled.{json,md}` |
 | 노트 | S3 `notes/<meetingId>/note.md` |
 | 메타데이터·상태 | DynamoDB (본문 없음, 키와 500자 프리뷰만) |
@@ -292,9 +331,11 @@ COGNITO_ID_TOKEN=<admin token> MEETING_ID=<id> \
   긴 회의는 데스크톱이 안전하다.
 - **브라우저·프로필마다 로컬 녹음이 따로다.** Chrome에서 녹음한 것은 Safari에서 보이지 않는다.
   "브라우저 데이터 삭제"는 업로드 전 녹음을 지운다.
-- **화자 분리는 Transcribe에만 의존한다.** Qwen은 화자 구분을 못 하고(`--diarize`는 pyannote에
-  위임하며 Hugging Face 토큰이 필요), 오픈소스 화자분리 상위 모델(DiariZen, Sortformer)은
-  비상업 라이선스다.
+- **5명 이상 회의는 화자 구분이 틀리기 쉽다.** NVIDIA Nemotron 3 Diarization은 한국어 합성
+  대화에서 5~6명일 때 DER 10.5%였다(Transcribe 3.8%). 2~4명에서는 3.7%로 Transcribe와 같다
+  ([측정 결과](#화자-분리--nvidia-nemotron-3-diarization과-비교)). 최대 8명까지만 구분한다.
+- **8시간이 넘는 녹음은 전사되지 않는다.** Transcribe 배치의 최대 길이가 28,800초다. 정지를
+  잊은 17.5시간짜리 녹음이 `Internal Failure`로 실패한 적이 있다(한도 초과로 추정).
 - **Bedrock 과부하 시 노트 생성이 실패할 수 있다.** `ServiceUnavailableException`은 재시도하지만
   모델이 장시간 불안정하면 미팅이 `FAILED`가 된다. UI의 「노트 재생성」으로 다시 시도한다.
 - **관리자는 팀 배정을 바꿀 수 있으므로 사실상 모든 팀 노트를 볼 수 있다.** 다만 "나만 보기"

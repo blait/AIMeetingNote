@@ -543,35 +543,45 @@ export class MeetingSttStack extends cdk.Stack {
     });
 
     /**
-     * The GPU worker's upload is the signal that the second transcript is ready.
+     * The GPU worker's upload is the signal that its transcript is ready.
      *
      * Using the object-created event rather than having the worker call back means
      * a worker that dies after uploading still advances the pipeline, and the
      * worker needs no permission beyond writing its own prefix.
+     *
+     * A failed run uploads a `.failed` marker instead, so the meeting falls back to
+     * Transcribe immediately rather than at the reaper's deadline.
      */
     new events.Rule(this, 'QwenTranscriptRule', {
-      description: 'Second-engine transcript arrival triggers note generation',
+      description: 'GPU transcript or failure marker triggers note generation',
       eventPattern: {
         source: ['aws.s3'],
         detailType: ['Object Created'],
         detail: {
           bucket: { name: [dataBucket.bucketName] },
-          // A wildcard, not `prefix` plus `suffix`: an array of matchers in EventBridge
+          // Wildcards, not `prefix` plus `suffix`: an array of matchers in EventBridge
           // is OR, so listing both would fire on either. The server uploads a `.log`
           // beside the transcript, and matching the prefix alone invoked summarization
-          // a second time with the log's key in place of a meeting id.
-          object: { key: [{ wildcard: 'qwen-transcripts/*.txt' }] },
+          // a second time with the log's key in place of a meeting id. Here the OR is
+          // the intent — exactly one of the two files is written per run.
+          object: {
+            key: [
+              // NVIDIA's speaker-attributed turns. The prefix predates the engine.
+              { wildcard: 'qwen-transcripts/*.turns.json' },
+              { wildcard: 'qwen-transcripts/*.failed' },
+            ],
+          },
         },
       },
       targets: [
         new targets.LambdaFunction(summarizeFn, {
           retryAttempts: 2,
-          // The key is `qwen-transcripts/<meetingId>.txt`; summarize expects
+          // The key is `qwen-transcripts/<meetingId>.turns.json`; summarize expects
           // `{ meetingId }`, so the id is lifted out of the key here rather than
           // teaching the handler about S3 event shapes.
           event: events.RuleTargetInput.fromObject({
             meetingId: events.EventField.fromPath('$.detail.object.key'),
-            fromQwenUpload: true,
+            fromGpuUpload: true,
           }),
         }),
       ],

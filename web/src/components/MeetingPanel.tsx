@@ -569,6 +569,7 @@ export const MeetingPanel = memo(function MeetingPanel({
             turns={turns.turns}
             speakerMap={turns.speakerMap}
             refined={turns.refined}
+            refineFailed={turns.refineFailed}
           />
         )}
       </div>

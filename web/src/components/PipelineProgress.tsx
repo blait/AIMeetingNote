@@ -22,8 +22,8 @@ const STAGES = [
 
 const HINTS: Record<string, string> = {
   upload: '녹음 파일을 서버로 보내는 중입니다.',
-  transcribe: 'Amazon Transcribe가 화자를 구분하며 전사하고 있습니다.',
-  refine: 'Qwen3-ASR로 한 번 더 전사해 단어 정확도를 높이고 있습니다.',
+  transcribe: 'Amazon Transcribe가 전사하고 있습니다.',
+  refine: 'NVIDIA Nemotron이 화자를 구분하며 다시 전사하고 있습니다.',
   note: '두 전사문을 대조해 보정하고 미팅노트를 작성하고 있습니다.',
 };
 

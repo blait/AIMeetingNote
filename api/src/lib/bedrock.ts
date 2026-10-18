@@ -44,9 +44,24 @@ const MAX_ATTEMPTS = 4;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+export interface ConverseOptions {
+  /**
+   * Turns the model's own reasoning off, for work that is mechanical rather than
+   * analytical.
+   *
+   * Sonnet 5 reasons before answering by default, and the reasoning is billed against
+   * `maxTokens`. Correcting 151 short NVIDIA segments against Transcribe's text sent
+   * it into reasoning that consumed a 12k budget without writing one visible
+   * character, and a 48k budget after eight minutes — the window came back truncated.
+   * Off, the same window finished in 84 s using 8.4k tokens.
+   */
+  noThinking?: boolean;
+}
+
 export async function converseDetailed(
   prompt: string,
   maxTokens = DEFAULT_MAX_TOKENS,
+  options: ConverseOptions = {},
 ): Promise<ConverseResult> {
   const command = new ConverseCommand({
     modelId: MODEL_ID,
@@ -54,6 +69,9 @@ export async function converseDetailed(
     // No `temperature`: Sonnet 5 rejects it as deprecated ("`temperature` is
     // deprecated for this model") and the whole call fails.
     inferenceConfig: { maxTokens },
+    ...(options.noThinking
+      ? { additionalModelRequestFields: { thinking: { type: 'disabled' } } }
+      : {}),
   });
 
   let res;

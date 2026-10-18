@@ -1,6 +1,6 @@
 /** Generates the meeting note, and the calendar title, from the dialogue. */
 import { getMeeting, updateMeeting } from '../lib/ddb';
-import { renderDialogue } from '../lib/diarize';
+import { formatOffset, renderDialogue } from '../lib/diarize';
 import type { DialogueTurn } from '../lib/diarize';
 import {
   CHUNK_THRESHOLD_TOKENS,
@@ -11,6 +11,7 @@ import {
 } from '../lib/bedrock';
 import {
   buildChunkPrompt,
+  buildGpuReconcilePrompt,
   buildNotePrompt,
   buildReconcilePrompt,
   buildReducePrompt,
@@ -26,7 +27,7 @@ interface SummarizeEvent {
    * happens here.
    */
   meetingId: string;
-  fromQwenUpload?: boolean;
+  fromGpuUpload?: boolean;
 }
 
 /**
@@ -38,18 +39,36 @@ interface SummarizeEvent {
  */
 const RECONCILE_MAX_TOKENS = 48_000;
 
-/** `qwen-transcripts/<meetingId>.txt` → `<meetingId>`; anything else passes through. */
-function meetingIdOf(value: string): string {
-  const m = /^qwen-transcripts\/(.+)\.txt$/.exec(value);
-  return m?.[1] ?? value;
+/**
+ * `qwen-transcripts/<meetingId>.turns.json` or `.failed` → `<meetingId>`, and which of
+ * the two the worker wrote; anything else passes through as an id.
+ */
+function sourceOf(value: string): { meetingId: string; workerFailed: boolean } {
+  const m = /^qwen-transcripts\/(.+?)\.(turns\.json|failed)$/.exec(value);
+  return { meetingId: m?.[1] ?? value, workerFailed: m?.[2] === 'failed' };
 }
 
 export const handler = async (event: SummarizeEvent): Promise<void> => {
-  const meetingId = meetingIdOf(event.meetingId);
+  const { meetingId, workerFailed } = sourceOf(event.meetingId);
   const meeting = await getMeeting(meetingId);
   if (!meeting) {
     console.error(`No meeting record for ${meetingId}`);
     return;
+  }
+  // The reaper may already have written the note from Transcribe alone. A result
+  // arriving after that would only rewrite it — and discard any edits made since.
+  if (event.fromGpuUpload && meeting.status === 'DONE') {
+    console.warn(`Ignoring late GPU result for ${meetingId}; note already written`);
+    return;
+  }
+  let refineFailure: string | undefined;
+  if (workerFailed) {
+    const marker = await getText(event.meetingId).catch(() => 'marker unreadable');
+    refineFailure = marker.split('\n')[0]?.trim() || 'failed';
+    console.error(
+      `GPU transcription failed for ${meetingId}; writing the note from Transcribe alone. ` +
+        `${marker.trim()} (log: qwen-transcripts/${meetingId}.log)`,
+    );
   }
   if (!meeting.dialogueKey) {
     await updateMeeting(meetingId, {
@@ -60,7 +79,11 @@ export const handler = async (event: SummarizeEvent): Promise<void> => {
   }
 
   try {
-    const { turns } = await getJson<{ turns: DialogueTurn[] }>(meeting.dialogueKey);
+    const dialogueDoc = await getJson<{ turns: DialogueTurn[]; speakers?: string[] }>(
+      meeting.dialogueKey,
+    );
+    const { turns } = dialogueDoc;
+    const transcribeLabels = dialogueDoc.speakers ?? [...new Set(turns.map((t) => t.speaker))];
     // No document heading here: this text is the model's input, and the prompt
     // supplies the meeting metadata separately.
     const dialogue = renderDialogue(turns, { speakerMap: meeting.speakerMap });
@@ -71,45 +94,68 @@ export const handler = async (event: SummarizeEvent): Promise<void> => {
       attendees: meeting.attendees,
       startUtc: meeting.startUtc,
       durationSec: meeting.durationSec,
-      speakers: meeting.speakers,
+      speakers: transcribeLabels,
     };
 
     /**
-     * Qwen's transcript, when the GPU worker produced one.
+     * The GPU engine's speaker-attributed turns, when the worker produced them.
      *
-     * Absent whenever the worker failed, was skipped, or has not finished — a
-     * second engine is an accuracy improvement, not a dependency, so the note
-     * must still be written from Transcribe alone.
+     * Absent whenever the worker failed, was skipped, or has not finished — the GPU
+     * engine improves the transcript but is not a dependency, so the note must still
+     * be written from Transcribe alone.
      */
-    const qwenText = meeting.qwenTextKey
+    const gpuTurns = meeting.gpuTurnsKey && !workerFailed
+      ? await getJson<{ turns: DialogueTurn[] }>(meeting.gpuTurnsKey)
+          .then((r) => r.turns)
+          .catch((err) => {
+            console.warn(`GPU transcript unreadable, using Transcribe only: ${err.message}`);
+            return undefined;
+          })
+      : undefined;
+
+    // Meetings processed before the switch to NVIDIA carry Qwen's plain text instead;
+    // regenerating one of their notes still reconciles against it.
+    const qwenText = !gpuTurns?.length && meeting.qwenTextKey && !workerFailed
       ? await getText(meeting.qwenTextKey).catch((err) => {
           console.warn(`Qwen transcript unreadable, using Transcribe only: ${err.message}`);
           return undefined;
         })
       : undefined;
 
-    let raw: string;
     let reconciledTurns: DialogueTurn[] | undefined;
+    // The labels of whichever transcript the reader ends up with — NVIDIA's when its
+    // turns are used, Transcribe's otherwise — since these are what the UI offers to
+    // name. Taken from the transcript every time rather than kept from the record: a
+    // rerun that fell back to Transcribe would otherwise keep a previous run's
+    // NVIDIA labels beside Transcribe's turns.
+    let speakers = transcribeLabels;
 
-    if (qwenText?.trim()) {
-      const speakerLabels = meeting.speakers ?? [...new Set(turns.map((t) => t.speaker))];
-      reconciledTurns = await reconcileInWindows(turns, qwenText, {
-        ...ctx,
-        speakerLabels,
-      });
+    if (gpuTurns?.length) {
+      const labels = [...new Set(gpuTurns.map((t) => t.speaker))];
+      speakers = labels;
+      reconciledTurns = await reconcileInWindows(
+        gpuTurns,
+        (windows) => timeSlices(windows, turns),
+        (window, slice) =>
+          buildGpuReconcilePrompt(window, slice, { ...ctx, speakers: labels, speakerLabels: labels }),
+      );
+    } else if (qwenText?.trim()) {
+      reconciledTurns = await reconcileInWindows(
+        turns,
+        (windows) => proportionalSlices(windows, qwenText),
+        (window, slice) => buildReconcilePrompt(window, slice, { ...ctx, speakerLabels: transcribeLabels }),
+      );
       if (!reconciledTurns) {
         console.warn('Reconcile produced nothing usable; keeping Transcribe turns');
       }
-
-      // The note reads the corrected text when there is one — cleaner input than
-      // either raw transcript, and no second reconciliation for the model to do.
-      const noteSource = reconciledTurns
-        ? renderDialogue(reconciledTurns, { speakerMap: meeting.speakerMap })
-        : dialogue;
-      raw = await notePass(noteSource, ctx);
-    } else {
-      raw = await notePass(dialogue, ctx);
     }
+
+    // The note reads the corrected text when there is one — cleaner input than either
+    // raw transcript, and no second reconciliation for the model to do.
+    const raw = await notePass(
+      reconciledTurns ? renderDialogue(reconciledTurns, { speakerMap: meeting.speakerMap }) : dialogue,
+      { ...ctx, speakers },
+    );
 
     const { title, body } = splitTitle(raw);
     const noteKey = `notes/${meetingId}/note.md`;
@@ -141,6 +187,11 @@ export const handler = async (event: SummarizeEvent): Promise<void> => {
       // The generated title labels the calendar block, unless the user named it.
       title: meeting.titleOverride ?? title ?? meeting.originalFilename,
       failureReason: undefined,
+      // Cleared once the second engine has contributed; otherwise the reason stands —
+      // the worker's exit status from its marker, or `timeout` set by the reaper.
+      refineFailure: reconciledKey ? undefined : (refineFailure ?? meeting.refineFailure),
+      speakers,
+      ...(workerFailed ? { gpuTurnsKey: undefined } : {}),
     });
 
     console.log(`Note written for ${meetingId}: title="${title ?? '(none)'}" ${body.length} chars`);
@@ -164,15 +215,19 @@ export const handler = async (event: SummarizeEvent): Promise<void> => {
  *
  * So the work is split by speaker turn, each window carrying its own slice of both
  * transcripts. A window that fails or comes back unparseable falls back to its
- * original Transcribe turns, which keeps the meeting complete either way.
+ * original turns — those of the base transcript, whose speakers the result keeps —
+ * so the meeting stays complete either way.
+ *
+ * `turns` is the base transcript; `slicesFor` cuts the other engine's text into one
+ * slice per window, and `promptFor` builds the request from a window and its slice.
  */
 async function reconcileInWindows(
   turns: DialogueTurn[],
-  qwenText: string,
-  ctx: Parameters<typeof buildReconcilePrompt>[2],
+  slicesFor: (windows: DialogueTurn[][]) => string[],
+  promptFor: (window: string, slice: string) => string,
 ): Promise<DialogueTurn[] | undefined> {
   /**
-   * Characters of Transcribe dialogue per window.
+   * Characters of base dialogue per window.
    *
    * Sized so the reply stays well inside the output ceiling: the corrected text is
    * about as long as the input, and Korean runs near one token per character.
@@ -197,22 +252,10 @@ async function reconcileInWindows(
 
   console.log(`Reconciling in ${windows.length} window(s)`);
 
-  // Qwen's text has no turn structure, so it is divided proportionally by character
-  // count. The split lands mid-sentence, which is fine: the prompt asks the model to
-  // align by content, and each window's slice covers the same stretch of audio.
-  const totalChars = turns.reduce((n, t) => n + t.text.length, 0) || 1;
-  let qwenAt = 0;
-
   // Slices are computed up front so the windows can run concurrently: sequentially,
   // a three-hour meeting would need more than Lambda's 15-minute ceiling.
-  const jobs = windows.map((window) => {
-    const share = window.reduce((n, t) => n + t.text.length, 0) / totalChars;
-    // A 15% overlap on the tail gives the model context past its own boundary.
-    const take = Math.round(qwenText.length * share * 1.15);
-    const slice = qwenText.slice(qwenAt, qwenAt + take);
-    qwenAt += Math.round(qwenText.length * share);
-    return { window, slice };
-  });
+  const slices = slicesFor(windows);
+  const jobs = windows.map((window, i) => ({ window, slice: slices[i] ?? '' }));
 
   /**
    * Windows run a couple at a time, not all at once.
@@ -230,8 +273,10 @@ async function reconcileInWindows(
   ): Promise<DialogueTurn[]> => {
     try {
       const result = await converseDetailed(
-        buildReconcilePrompt(renderDialogue(window, {}), slice, ctx),
+        promptFor(renderDialogue(window, {}), slice),
         RECONCILE_MAX_TOKENS,
+        // Correction, not analysis: see `ConverseOptions.noThinking`.
+        { noThinking: true },
       );
       const parsed = parseReconciled(result.text);
       if (result.truncated || !parsed?.length) {
@@ -261,9 +306,50 @@ async function reconcileInWindows(
 }
 
 /**
+ * Transcribe's lines for each window of GPU turns, divided by time.
+ *
+ * Both transcripts carry times, so each window gets the Transcribe turns that start
+ * between its own first turn and the next window's — the first window from zero, the
+ * last to the end. Every line lands in exactly one window: overlapping the ranges
+ * would hand a line to two windows, and the instruction to keep lines only
+ * Transcribe has would then write it twice. Speakers are left out on purpose; see
+ * `buildGpuReconcilePrompt`.
+ */
+function timeSlices(windows: DialogueTurn[][], reference: DialogueTurn[]): string[] {
+  const starts = windows.map((w, i) => (i === 0 ? -Infinity : (w[0]?.startSec ?? 0)));
+  return windows.map((_, i) => {
+    const from = starts[i] ?? -Infinity;
+    const to = starts[i + 1] ?? Infinity;
+    return reference
+      .filter((t) => t.startSec >= from && t.startSec < to)
+      .map((t) => `[${formatOffset(t.startSec)}] ${t.text}`)
+      .join('\n');
+  });
+}
+
+/**
+ * Qwen's text for each window, divided proportionally by character count.
+ *
+ * Qwen's text has no turn structure, so there is nothing better to cut on. The split
+ * lands mid-sentence, which is fine: the prompt asks the model to align by content,
+ * and each window's slice covers the same stretch of audio.
+ */
+function proportionalSlices(windows: DialogueTurn[][], qwenText: string): string[] {
+  const totalChars = windows.flat().reduce((n, t) => n + t.text.length, 0) || 1;
+  let at = 0;
+  return windows.map((window) => {
+    const share = window.reduce((n, t) => n + t.text.length, 0) / totalChars;
+    // A 15% overlap on the tail gives the model context past its own boundary.
+    const slice = qwenText.slice(at, at + Math.round(qwenText.length * share * 1.15));
+    at += Math.round(qwenText.length * share);
+    return slice;
+  });
+}
+
+/**
  * Writes the note from a single transcript.
  *
- * The path taken when there is no Qwen transcript to reconcile against, and the
+ * The path taken when there is no GPU transcript to reconcile against, and the
  * fallback when reconciling overruns the token ceiling.
  */
 async function notePass(

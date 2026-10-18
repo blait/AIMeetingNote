@@ -80,15 +80,17 @@ async function reapTeam(teamId: string): Promise<number> {
      *
      * Spot capacity can vanish, an instance can fail to boot, transcription can
      * hang. None of that should cost the meeting: Transcribe's transcript is
-     * already in hand, so drop the second engine and summarize from one source.
-     * `qwenTextKey` is cleared so summarize does not wait on a file that will
-     * never arrive.
+     * already in hand, so drop the GPU engine and summarize from one source.
+     * Its key is cleared so summarize does not wait on a file that will never
+     * arrive.
      */
     if (m.status === 'REFINING' && age > REFINE_DEADLINE_MS) {
       console.warn(`Refine timed out for ${m.meetingId}; summarizing from Transcribe alone`);
       await updateMeeting(m.meetingId, {
         status: 'SUMMARIZING',
+        gpuTurnsKey: undefined,
         qwenTextKey: undefined,
+        refineFailure: 'timeout',
       });
       await lambda.send(
         new InvokeCommand({

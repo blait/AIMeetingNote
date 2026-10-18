@@ -46,7 +46,7 @@ export const TITLE_PREFIX = '# ';
  * which also means it reads clean input rather than two conflicting sources.
  */
 export interface ReconcileContext extends NoteContext {
-  /** Speaker labels Transcribe found, so the model knows the expected cast. */
+  /** Speaker labels of the transcript that supplies speakers, so the model knows the cast. */
   speakerLabels: string[];
 }
 
@@ -120,6 +120,103 @@ export function buildReconcilePrompt(
     '## B. Qwen 전사문 (단어 정확, 화자 없음)',
     '',
     qwenText,
+  );
+
+  return lines.join('\n');
+}
+
+/**
+ * Builds the prompt that corrects the GPU engine's transcript against Transcribe's.
+ *
+ * Since the switch to NVIDIA Nemotron, the GPU engine produces speaker-attributed
+ * turns, so it is the base: its speakers and times are kept as they are, and its
+ * words are corrected where Transcribe's reading of the same stretch makes more
+ * sense. On our Korean benchmark Transcribe's words were the more accurate of the two
+ * (CER 4.34% against 5.02%), which is why the model is told to pick whichever reading
+ * fits the context rather than always deferring to the base.
+ *
+ * Transcribe's lines arrive with times but without speakers. Both engines number
+ * their speakers `spk_N`, independently, and showing both numberings would invite
+ * the model to mix them.
+ *
+ * Lines only Transcribe has are kept: the GPU engine's text came to 94–101% of
+ * Transcribe's on three of our meetings, so it does drop some speech, and a note
+ * missing what was said is worse than a line attributed by context.
+ */
+export function buildGpuReconcilePrompt(
+  gpuDialogue: string,
+  transcribeText: string,
+  ctx: ReconcileContext,
+): string {
+  const labels = ctx.speakerLabels.join(', ');
+  const lines: string[] = [
+    '같은 회의 녹음을 두 개의 음성인식 엔진으로 전사했습니다.',
+    '두 전사문을 대조해 하나의 정확한 전사문을 만드세요.',
+    '',
+    '## 두 전사문의 성격',
+    '',
+    '**A. NVIDIA 전사문 (기준)** — Nemotron 3.5 ASR과 Nemotron 3 Diarization의 출력입니다.',
+    '  화자 구분과 발언 시각이 있습니다. 단어에는 오인식이 섞여 있습니다',
+    '  (예: "화면 공유"를 "파면 공유"로).',
+    '',
+    '**B. Transcribe 전사문 (참고)** — 같은 구간을 다른 엔진으로 전사한 것입니다. 화자 정보는',
+    '  일부러 뺐습니다. 띄어쓰기가 뭉개지거나 같은 영어 단어를 매번 다르게 음차하는 경향이',
+    '  있습니다(예: Bedrock을 "배드락"과 "베드락"으로 혼용).',
+    '',
+  ];
+
+  const meta: string[] = [];
+  if (ctx.title) meta.push(`- 사용자가 지정한 회의명: ${ctx.title}`);
+  const kst = toKst(ctx.startUtc);
+  if (kst) meta.push(`- 일시(KST): ${kst}`);
+  if (ctx.durationSec) meta.push(`- 길이: 약 ${Math.round(ctx.durationSec / 60)}분`);
+  if (ctx.attendees?.length) meta.push(`- 참석자: ${ctx.attendees.join(', ')}`);
+  meta.push(`- NVIDIA가 찾은 화자: ${labels}`);
+  lines.push('## 회의 정보', ...meta, '');
+
+  lines.push(
+    '## 작업 — 전사문 재작성',
+    '',
+    '- **화자와 시각은 A를 그대로** 쓰세요. 화자를 바꾸거나 합치거나 새로 만들지 마세요.',
+    `- 화자 라벨은 A에 나온 것(${labels})만 쓰세요.`,
+    '- **말의 내용은 A를 기준으로** 하되, A의 단어가 뜻이 통하지 않거나 B와 다르면',
+    '  **문맥상 맞는 쪽**을 고르세요. 한쪽이 뜻이 통하지 않으면 그쪽이 오인식입니다.',
+    '- 시각이 아니라 **말의 내용을 맞춰서** 대응시키세요. 두 엔진의 구간 나눔이 다릅니다.',
+    '- **B에만 있는 발언은 버리지 마세요.** A가 놓친 말입니다. B의 시각으로 끼워 넣고,',
+    '  화자는 바로 앞뒤 A 발언의 화자 중 문맥에 맞는 쪽으로 하세요.',
+    '- 영어 기술 용어는 **원문 표기로 복원**하세요 (예: "배드락"·"베드락" → `Bedrock`,',
+    '  "람다" → `Lambda`, "셰어드 리스폰서빌리티" → `Shared Responsibility`,',
+    '  "에이전트 코어" → `AgentCore`). 같은 단어는 전체에서 한 가지로 통일하세요.',
+    '- 같은 단어가 3번 이상 연속 반복되면(예: "네 네 네 네 네…") 음성인식 오류이므로',
+    '  한 번으로 줄이세요.',
+    '- 읽기 힘든 간투사("어", "음", "그", "뭐")는 **뜻이 바뀌지 않는 범위에서만** 정리하세요.',
+    '- **없는 말을 만들지 마세요.** 양쪽 모두에 근거가 없는 문장은 쓰지 마세요.',
+    '',
+    '### 전사문 출력 형식 — 정확히 이 형식이어야 합니다',
+    '',
+    '```',
+    TRANSCRIPT_OPEN,
+    '[H:MM:SS] spk_0: 발언 내용',
+    '[H:MM:SS] spk_1: 발언 내용',
+    TRANSCRIPT_CLOSE,
+    '```',
+    '',
+    '- 한 줄에 한 발언. 줄 앞에 시각을 대괄호로, 그다음 화자 라벨과 콜론.',
+    '- 시각은 A에 있는 값을 쓰세요(B에서 끼워 넣은 발언은 B의 시각). 발언이 길면 줄 안에서',
+    '  이어 쓰고 줄을 나누지 마세요.',
+    '- 같은 화자가 이어 말하면 하나의 줄로 합치세요.',
+    '',
+    '전사문만 출력하세요. 요약이나 노트는 쓰지 마세요 — 그것은 별도로 요청합니다.',
+    '',
+    '---',
+    '',
+    '## A. NVIDIA 전사문 (화자·시각 기준)',
+    '',
+    gpuDialogue,
+    '',
+    '## B. Transcribe 전사문 (참고, 화자 없음)',
+    '',
+    transcribeText,
   );
 
   return lines.join('\n');

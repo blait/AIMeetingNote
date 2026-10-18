@@ -84,11 +84,19 @@ export interface MeetingItem {
   dialogueKey?: string;
   dialogueTextKey?: string;
   /**
-   * Plain text from the second engine (Qwen3-ASR), when the GPU worker produced it.
+   * Speaker-attributed turns from the GPU engine (NVIDIA Nemotron 3.5 ASR with
+   * Nemotron 3 Diarization), when the worker produced them.
    *
-   * Has no speaker labels or timestamps — those only exist in the Transcribe
-   * output. Absent when the worker failed or has not run, which is why every
-   * reader treats it as optional.
+   * When present these supply the transcript's speakers and times, with Transcribe
+   * as the cross-check. Absent when the worker failed, was skipped, or has not
+   * finished, which is why every reader treats it as optional.
+   */
+  gpuTurnsKey?: string;
+  /**
+   * Plain text from the previous GPU engine, Qwen3-ASR, which had no speakers.
+   *
+   * Only meetings processed before the switch to NVIDIA carry it. Still read, so
+   * regenerating one of their notes keeps the Qwen-corrected transcript.
    */
   qwenTextKey?: string;
   /**
@@ -98,6 +106,13 @@ export interface MeetingItem {
    * reconcile can be discarded without having lost the Transcribe original.
    */
   reconciledKey?: string;
+  /**
+   * Why the second engine produced nothing: the worker's exit status, or `timeout`
+   * when the reaper gave up on it. Absent when it succeeded or was never asked
+   * (server stopped). Surfaced to readers because a silent fallback once hid a
+   * broken GPU for thirteen days.
+   */
+  refineFailure?: string;
   noteKey?: string;
   notePreview?: string;
   /** Set when a human edited the note, so regeneration can warn before discarding it. */

@@ -10,13 +10,16 @@
 
 ## 1. 왜 GPU 서버가 필요한가
 
-Qwen3-ASR-1.7B는 GPU가 필요하다. CPU 경로를 시도했지만 `qwen-asr`와 `transformers` 패키지의
-API가 서로 맞지 않아 실패했다(오디오 전달 방식 불일치). macOS에서는 MLX로 잘 돌아가지만
-MLX는 Apple 전용이라 EC2에서 쓸 수 없다.
+정밀 전사 엔진은 NVIDIA **Nemotron 3.5 ASR**(음성 인식)과 **Nemotron 3 Diarization**(화자 분리)을
+NVIDIA 가이드대로 묶은 결합 파이프라인이다. 화자와 단어가 한 엔진에서 함께 나온다. NeMo로
+GPU에서 돌고, 실측으로 23분 회의는 작업 전체 2분 42초, 59분 회의는 결합 파이프라인만 346초
+걸렸다.
 
-참고로 CPU 성능 자체는 부족하지 않다. Whisper large-v3를 `faster-whisper` int8로 재보니
-**1.1× 실시간**(60초 오디오 → 54초)이었다. 전사는 배치 작업이라 이 정도면 충분하다. 문제는
-속도가 아니라 Qwen을 CPU에서 실행할 경로가 현재 없다는 점이다.
+Transcribe는 그대로 먼저 돈다. Sonnet이 NVIDIA 전사문을 보정할 때 대조하는 근거이고, GPU
+단계가 실패하거나 꺼져 있을 때의 폴백이다.
+
+이전 엔진은 Qwen3-ASR-1.7B(vLLM)였다. 화자 구분을 못 해서 화자는 Transcribe에 맡겼다. 두
+엔진을 같은 한국어 데이터로 잰 결과는 README의 측정 결과에 있다.
 
 ---
 
@@ -33,13 +36,13 @@ MLX는 Apple 전용이라 EC2에서 쓸 수 없다.
 | g5.12xlarge | 48 | 192GB | A10G ×4 | 89GB | 5.672 |
 
 **`xlarge`부터 `8xlarge`까지 GPU가 똑같이 A10G 1장(22GB)이다.** 커지는 건 CPU와 RAM뿐이다.
-Qwen3-ASR은 VRAM 약 5GB만 쓰므로 더 큰 걸 사면 GPU는 그대로인데 돈만 더 낸다. GPU가 늘어나는
+NVIDIA 결합 파이프라인은 VRAM 약 4.7GB만 쓰므로 더 큰 걸 사면 GPU는 그대로인데 돈만 더 낸다. GPU가 늘어나는
 건 `12xlarge` 이상이지만 모델 하나를 순차로 돌리는 우리 용도에는 의미가 없다.
 
 `large`는 존재하지 않는다 — `xlarge`가 가장 작은 크기다.
 
 **온디맨드를 쓴다.** 스팟이 약 40% 싸지만($0.54~0.60 관측), 전사 중 중단되면 리퍼의 70분
-데드라인까지 기다린 뒤에야 폴백한다. 워커 한 번이 8~15분인데 그 지연을 감수할 만큼의 절약이
+데드라인까지 기다린 뒤에야 폴백한다. 워커 한 번이 3~7분인데 그 지연을 감수할 만큼의 절약이
 아니다.
 
 ---
@@ -80,7 +83,7 @@ aws ec2 run-instances --region us-east-1 \
   --instance-type g5.xlarge \
   --subnet-id <서브넷> \
   --iam-instance-profile Name=$PROFILE \
-  --block-device-mappings 'DeviceName=/dev/sda1,Ebs={VolumeSize=120,VolumeType=gp3}' \
+  --block-device-mappings 'DeviceName=/dev/sda1,Ebs={VolumeSize=150,VolumeType=gp3}' \
   --tag-specifications 'ResourceType=instance,Tags=[{Key=Name,Value=meeting-stt-qwen-server}]' \
   --query 'Instances[0].InstanceId' --output text
 ```
@@ -89,8 +92,10 @@ aws ec2 run-instances --region us-east-1 \
 정책도 이 태그로 `ssm:SendCommand` 대상을 제한한다. 태그가 다르면 아무 일도 일어나지 않고
 (조용히 Transcribe만으로 폴백) 파이프라인은 계속 동작한다.
 
-**디스크는 120GB 이상.** 기본 45GB로는 vLLM(수 GB)과 모델 캐시(4.4GB), 회의별 WAV(59분 =
-약 44MB)를 담기에 빡빡하다.
+**디스크는 150GB.** 75GB로 만든 서버가 96%까지 찼다. DLAMI에 CUDA 툴킷이 네 벌(12.8 /
+12.9 / 13.0 / 13.2, 합계 41GB) 들어 있고, 여기에 NeMo 환경 6.1GB와 모델 2.5GB가 더해진다.
+이전 엔진(vLLM 환경 9.7GB + 모델 4.4GB)도 되돌릴 때를 위해 남겨 두었다. gp3 볼륨은 운영 중에
+늘릴 수 있다(`aws ec2 modify-volume` → `growpart` → `resize2fs`, 재부팅 없음).
 
 ### 서버 안에서 한 번만 설치
 
@@ -109,9 +114,50 @@ for _ in $(seq 1 60); do
   sleep 5
 done
 DEBIAN_FRONTEND=noninteractive apt-get update -qq
-DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-  ffmpeg python3-venv ninja-build build-essential
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg libsndfile1 git
 
+# NeMo 는 Python 3.11 이상이 필요하고 서버 기본은 3.10 이다. uv 가 3.13 을 따로 받아 쓴다.
+curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+git clone --depth 1 https://github.com/NVIDIA-NeMo/Speech.git /opt/nemo-speech   # 검증한 커밋: a3afbd9
+cd /opt/nemo-speech
+# 드라이버 595 는 CUDA 13 을 지원하므로 cu13. 1분 남짓, 6.1GB
+UV_CACHE_DIR=/opt/uv-cache uv sync --python 3.13 --extra asr --extra cu13 --no-dev
+rm -rf /opt/uv-cache
+
+mkdir -p /opt/nemotron /opt/work
+```
+
+전사 스크립트는 저장소의 `gpu/nemotron_run.py`다. 서버의 `/opt/nemotron/run.py`로 보낸다
+(로컬에서):
+
+```bash
+B64=$(base64 < gpu/nemotron_run.py | tr -d '\n')
+aws ssm send-command --instance-ids <인스턴스ID> --region us-east-1 \
+  --document-name AWS-RunShellScript \
+  --parameters "commands=[\"echo $B64 | base64 -d > /opt/nemotron/run.py\"]"
+```
+
+### 모델 미리 받아두기
+
+**반드시 해야 한다.** `run.py`는 오프라인(`HF_HUB_OFFLINE=1`)으로 돈다 — Hugging Face 장애가
+회의를 실패시키지 않게 하고, 실행마다 새 버전을 확인하는 시간도 없앤다. 그래서 모델이 캐시에
+없으면 실패한다. 두 모델 모두 Hugging Face 토큰 없이 받아진다.
+
+```bash
+# 런타임과 같은 경로로 받아야 캐시 구성이 같다. 1분 남짓, 2.5GB
+/opt/nemo-speech/.venv/bin/python -c "
+from nemo.collections.asr.models import ASRModel, SortformerEncLabelModel
+ASRModel.from_pretrained('nvidia/nemotron-3.5-asr-streaming-0.6b')
+SortformerEncLabelModel.from_pretrained('nvidia/Nemotron-3-Diarization')"
+```
+
+`huggingface_hub.snapshot_download`로 받으면 저장소의 데모 영상까지 받아 캐시가 6GB로 커진다.
+
+<details>
+<summary>이전 엔진: Qwen3-ASR (vLLM) 설치 — 되돌릴 때만 필요</summary>
+
+```bash
+apt-get install -y -qq python3-venv ninja-build build-essential
 python3 -m venv /opt/qwen
 /opt/qwen/bin/pip install -q --upgrade pip
 /opt/qwen/bin/pip install -q qwen-asr vllm    # 4~8분
@@ -162,7 +208,7 @@ with open(DEST,"w",encoding="utf-8") as f:
 print(f"done total={sum(len(x) for x in texts)} chars", flush=True)
 ```
 
-### 첫 실행으로 모델 미리 받아두기
+모델과 CUDA 커널 컴파일 캐시를 미리 만든다:
 
 ```bash
 # 아무 오디오로 한 번 돌려 모델(4.4GB)과 CUDA 커널 컴파일 캐시를 만든다
@@ -174,19 +220,83 @@ ffmpeg -nostdin -v error -y -f lavfi -i "sine=frequency=440:duration=10" \
 이 한 번이 이후 모든 회의의 준비 시간을 없앤다. 모델 다운로드 41초 + 로드 43초 + `torch.compile`
 51초가 여기서 끝난다.
 
-### 자동 업데이트 끄기
+되돌리려면 NVIDIA로 바꾼 커밋을 `git revert` 하고 배포한다. 이 환경(`/opt/qwen`)과 모델
+캐시는 서버에 그대로 남아 있다. 교체 전에 Qwen으로 처리된 회의는 지금도 노트를 다시 만들 때
+Qwen 전사문으로 보정된다.
+
+</details>
+
+### 커널 업데이트를 견디게 하기
+
+**이 단계를 빠뜨리면 몇 주 뒤 GPU가 조용히 사라진다.** 실제로 13일 동안 그랬다(아래
+[13일간 꺼져 있던 정밀 전사](#13일간-꺼져-있던-정밀-전사)).
 
 ```bash
-systemctl disable --now unattended-upgrades
+# 1) 커널 메타 패키지의 hold 를 풀어, 새 커널이 올 때 헤더도 함께 오게 한다
+apt-mark unhold linux-aws linux-image-aws linux-headers-aws
+DEBIAN_FRONTEND=noninteractive apt-get install -y \
+  linux-aws linux-image-aws linux-headers-aws "linux-headers-$(uname -r)"
+
+# 2) 쓰지 않는 EFA DKMS 모듈 제거. g5.xlarge 는 EFA 를 지원하지 않고, 새 커널에서 이 모듈
+#    빌드가 실패하면 헤더 패키지 설정이 중단돼 이후 모든 apt 작업이 막힌다
+for m in $(dkms status | awk -F'[/,]' '/^efa/ {print $1"/"$2}' | sort -u); do
+  dkms remove "$m" --all
+done
+
+# 3) 부팅 때 드라이버가 없으면 스스로 다시 빌드하는 유닛 (2차 방어)
+cat > /usr/local/sbin/nvidia-heal <<'H'
+#!/bin/bash
+set -u
+nvidia-smi -L >/dev/null 2>&1 && exit 0
+K=$(uname -r)
+for _ in $(seq 1 120); do fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1 || break; sleep 5; done
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "linux-headers-$K"
+V=$(dkms status nvidia | sed -n 's#^nvidia/\([^,]*\),.*#\1#p' | head -1)
+dkms install "nvidia/$V" -k "$K" && modprobe nvidia && modprobe nvidia_uvm
+nvidia-smi -L
+H
+chmod 755 /usr/local/sbin/nvidia-heal
+cat > /etc/systemd/system/nvidia-heal.service <<'U'
+[Unit]
+Description=Rebuild the NVIDIA kernel module if the running kernel lacks it
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/nvidia-heal
+TimeoutStartSec=1800
+
+[Install]
+WantedBy=multi-user.target
+U
+systemctl daemon-reload && systemctl enable nvidia-heal.service
 ```
 
-`apt-get install build-essential`이 재부팅을 유발해 전사 중이던 프로세스가 사라진 적이 있다.
-`/var/log/cloud-init-output.log`에 `Up 9.41 seconds`가 찍혀 있어 알아냈다.
+왜 필요한가. 커널은 두 경로로 바뀐다:
+
+- **설치** — Ubuntu의 `apt-daily-upgrade.timer`가 매일 `unattended-upgrade`를 돌려 보안
+  업데이트를 설치한다. DLAMI는 `linux-aws`·`linux-image-aws`·`linux-headers-aws`를 hold 해
+  두었지만 `linux-modules-extra-aws`는 빠뜨렸고, 이 패키지가 올라가면서 새 커널 이미지를
+  끌고 들어왔다. 헤더는 hold 때문에 따라오지 않았다.
+- **재부팅** — 계정의 패치 정책(`AWS-RunPatchBaseline`, `RebootIfNeeded`)이 7일마다(지금은
+  월요일 17:00 KST 무렵) 모든 인스턴스를 패치하고 필요하면 재부팅한다. 계정 단위 보안
+  통제이므로 끄지 말고 견디게 만든다.
+
+새 커널로 부팅했는데 헤더가 없으면 DKMS가 NVIDIA 모듈을 빌드하지 못한다. `nvidia-smi`가
+실패하고 vLLM은 `RuntimeError: Device string must not be empty`로 죽는다.
+
+이 문서의 이전 판은 `systemctl disable --now unattended-upgrades`를 권했는데 **효과가 없다.**
+그 서비스는 종료 시점 훅일 뿐이고 실제 업그레이드는 위의 타이머가 돌린다. 이전 판에 쓴 원인
+("`apt-get install build-essential`이 재부팅을 유발")도 틀렸다. 서버를 만든 지 9분 만의 재부팅은
+패치 정책으로 보인다 — SSM 에이전트 로그에 첫 부팅 직후 `AWS-RunPatchBaseline` 실행이 남아
+있고, 이 정책은 SSM 등록 즉시 한 번 실행된다(`ApplyOnlyAtCronInterval: false`). 서버를 만든
+직후 설치를 시작하면 이 재부팅에 맞을 수 있으니, 첫 재부팅을 확인한 뒤 설치하는 편이 안전하다.
 
 ### 스택에 연결
 
 ```bash
-export QWEN_SERVER_TAG=meeting-stt-qwen-server   # 기본값이라 생략 가능
+export QWEN_SERVER_TAG=meeting-stt-qwen-server   # 기본값이라 생략 가능. 이름은 이전 엔진 시절 그대로
 npm run deploy
 ```
 
@@ -208,7 +318,16 @@ aws ec2 stop-instances  --instance-ids $IID --region us-east-1
 aws ec2 start-instances --instance-ids $IID --region us-east-1
 ```
 
-정지 중에는 EBS 비용만 든다(120GB gp3 ≈ 월 $10). 설치와 모델 캐시는 그대로 남는다.
+정지 중에는 EBS 비용만 든다(150GB gp3 ≈ 월 $12). 설치와 모델 캐시는 그대로 남는다.
+
+시작한 뒤에는 GPU가 잡히는지 확인한다. 정지해 있던 동안 새 커널이 설치됐다면 첫 부팅에서
+`nvidia-heal`이 드라이버를 다시 빌드하느라 몇 분 걸릴 수 있다 — 그동안 들어온 회의는
+Transcribe 전사문으로 노트가 만들어진다.
+
+```bash
+aws ssm send-command --instance-ids $IID --region us-east-1 \
+  --document-name AWS-RunShellScript --parameters 'commands=["nvidia-smi -L"]'
+```
 
 ### 진행 상황 보기
 
@@ -224,10 +343,27 @@ aws ssm get-command-invocation --command-id <ID> --instance-id $IID --region us-
 
 실패한 회의의 로그는 S3에도 올라간다: `qwen-transcripts/<meetingId>.log`.
 
-### 멈춘 미팅
+### 실패한 미팅
 
-`REFINING`에서 70분이 지나면 리퍼가 Transcribe 전사문만으로 노트를 만들고 넘긴다. 즉시
-처리하려면:
+GPU 작업이 실패하면 서버가 `qwen-transcripts/<meetingId>.failed`를 올리고, 그 파일의 도착이
+곧바로 노트 생성을 시작시킨다. 노트는 Transcribe 전사문으로 만들어지고, 전사문 화면에
+"정밀 전사(GPU 서버)가 실패해 음성인식 원문을 표시합니다"가 뜬다. 사유는 `.failed` 첫 줄의
+종료 코드와 같은 이름의 `.log`에 남는다.
+
+| 종료 코드 | 의미 |
+|---|---|
+| 10 | GPU 잠금 실패 |
+| 11 | 오디오 다운로드 실패 |
+| 12 | ffmpeg 변환 실패 |
+| 13 | GPU 전사 실패(NeMo) |
+| 14 | 전사문 업로드 실패 |
+| 15 | 전사 결과가 비어 있음(음성이 없는 녹음 포함) |
+| 16 | GPU 드라이버 없음(`nvidia-smi` 실패) — 대개 커널 업데이트 |
+
+작업이 아무 파일도 남기지 않고 멈추면 `REFINING`에서 70분 뒤 리퍼가 같은 폴백을 한다.
+
+서버를 고친 뒤 정밀 전사를 다시 받으려면 `RefineFn`을 직접 호출한다. **노트가 다시
+만들어지므로 직접 수정한 내용은 덮어써진다.**
 
 ```bash
 aws lambda invoke --function-name <RefineFn> --region us-east-1 \
@@ -255,7 +391,7 @@ aws lambda invoke --function-name <RefineFn> --region us-east-1 \
 | 전사 중 오디오 파일이 사라짐 | systemd가 `/tmp`를 청소 | `/opt/work` 사용 |
 | `bash: wen/bin/python: No such file` | `ffmpeg`가 stdin(=파이프로 들어온 스크립트)을 읽어 다음 줄 앞부분을 먹음 | `-nostdin` + 스크립트를 파일로 실행 |
 | `Illegal option -o pipefail` | SSM `AWS-RunShellScript`는 `sh`로 실행 | base64로 감싸 `bash`에 전달 |
-| 재부팅으로 프로세스 소멸 | `apt-get install`이 unattended-upgrades를 깨움 | 서비스 비활성 |
+| 설치 도중 재부팅 | 계정 패치 정책이 SSM 등록 직후 실행돼 패치 후 재부팅 (처음엔 unattended-upgrades 탓으로 오진) | 첫 재부팅 뒤에 설치 |
 
 ### 동시 실행 — 파일 경로를 공유해서 서로 덮어썼다
 
@@ -279,6 +415,37 @@ aws lambda invoke --function-name <RefineFn> --region us-east-1 \
 (`/opt/work/job-<meetingId>.sh`), 그리고 `flock`으로 GPU를 한 번에 하나만 쓰게 했다. 동시에
 올려도 실패하지 않고 줄을 선다.
 
+### 13일간 꺼져 있던 정밀 전사
+
+10월 5일 새 커널로 재부팅된 뒤 10월 18일 복구까지, 모든 GPU 작업이 vLLM 시작 단계에서
+`RuntimeError: Device string must not be empty`로 실패했다. 원인은 위
+[커널 업데이트를 견디게 하기](#커널-업데이트를-견디게-하기)에 적은 그대로다 — 새 커널에 맞는
+NVIDIA 모듈이 없었다.
+
+아무도 몰랐다. 파이프라인이 설계대로 Transcribe 전사문으로 노트를 만들었기 때문이다. 대가는
+이랬다(DynamoDB 타임스탬프로 계산):
+
+| | 업로드 → 노트 | 회의 길이 | 전사문 |
+|---|---|---|---|
+| 정상(9/29, 5건) | 9.8~23.1분 | 19~49분 | 두 엔진 대조 보정본 |
+| 장애 기간(10/6~10/13, 5건) | 71.9~77.8분 | 6초~9분 | Transcribe 원문 |
+
+9분짜리 회의가 78분을 기다렸다. 실패한 작업이 아무것도 알리지 않아서, 매번 리퍼의 70분
+기한이 지나서야 폴백했다.
+
+**고친 것:**
+
+1. 커널 헤더가 커널을 따라오게 하고, 부팅 때 드라이버를 스스로 다시 빌드한다.
+2. 작업이 실패하면 `.failed` 표식을 올려 즉시 폴백한다. 표식이 도착하고 4초 뒤 노트 생성이
+   시작됐다(70분 대기가 사라졌다).
+3. 작업 시작 전에 `nvidia-smi`를 확인한다. 드라이버가 없으면 2분짜리 vLLM 기동을 기다리지
+   않고 즉시 `exit 16`으로 끝난다.
+4. 전사문 화면이 "정밀 전사(GPU 서버)가 실패해 음성인식 원문을 표시합니다"라고 말한다.
+   서버가 꺼져 있어서 건너뛴 경우와 구분된다.
+
+교훈은 하나다. **폴백은 실패를 숨긴다.** 사용자에게 피해가 가지 않게 만든 장치가 바로
+그 이유로 13일간 장애를 가렸다. 폴백할 때는 폴백했다는 사실이 보여야 한다.
+
 ### 보정이 회의의 96%를 조용히 버렸다
 
 전사문 전체를 다시 쓰면서 노트까지 한 번에 요청했다. 59분 회의는 전사문만 약 25k 토큰이라
@@ -292,6 +459,15 @@ keeping 1 parsed turns`가 남아 있었다.
 
 윈도우를 전부 병렬로 던졌다가 4개가 함께 `ServiceUnavailableException`으로 재시도 예산을
 소진한 적도 있다. 지금은 2개씩 처리한다.
+
+### NVIDIA로 교체하며
+
+| 문제 | 원인 | 해결 |
+|---|---|---|
+| 보정 구간 하나가 8분 걸리고 잘림 | Sonnet 5는 기본으로 답 전에 추론하고, 그 토큰이 출력 한도에서 나간다. 151개 짧은 구간을 대조하다 12k 한도를 보이는 글자 하나 없이 다 썼다 | 보정 호출만 추론을 끔(`thinking: disabled`). 같은 구간이 84초, 8.4k 토큰 |
+| 무음 녹음이 GPU 실패로 기록됨 | NeMo가 음성을 못 찾으면 결과 파일을 아예 만들지 않는다 | 빈 결과로 처리 → `exit 15` |
+| 모델 캐시가 6GB | `snapshot_download`가 저장소의 데모 영상까지 받음 | 런타임과 같은 `from_pretrained`로 받음(2.5GB) |
+| NVIDIA 화자 번호가 건너뜀(`speaker_0, 1, 3`) | 모델의 출력 채널 번호 그대로 | 첫 등장 순서로 `spk_0, spk_1, …` — 화자 이름 지정 UI가 쓰는 형식 |
 
 ### 그 외
 
@@ -326,7 +502,18 @@ keeping 1 parsed turns`가 남아 있었다.
 
 ---
 
-## 7. GPU 없이 쓰기
+## 7. 모델 평가 다시 하기
+
+`scripts/nemotron-eval.py`를 서버의 NeMo 환경에서(`prep` → `asr` → `diar` → `multitalker`),
+`scripts/nemotron-score.py`를 로컬에서 돌린다. 공개셋 200문장 CER, 합성 대화 15개의 DER과
+cpCER, 실제 회의에서의 화자 일치도를 낸다 — README 측정 결과의 숫자가 전부 여기서 나왔다.
+
+평가 작업도 운영 작업과 같은 `flock /opt/work/gpu.lock`으로 감싸야 한다. 그 사이 회의가
+올라오면 두 프로세스가 GPU 메모리를 두고 다투다 실패할 수 있다.
+
+---
+
+## 8. GPU 없이 쓰기
 
 `QWEN_SERVER_TAG`를 빈 값으로 배포하거나 서버를 정지해 두면 정밀 전사 단계를 건너뛴다.
 
@@ -334,5 +521,6 @@ keeping 1 parsed turns`가 남아 있었다.
 QWEN_SERVER_TAG= npm run deploy
 ```
 
-이 경우 Transcribe 전사문만으로 노트를 만든다. 보정 효과(영어 용어 복원, 표기 통일)는
-없어지지만 파이프라인은 완전히 동작하고, 공개셋 CER 기준으로 Transcribe는 4.34%로 2위다.
+이 경우 Transcribe 전사문만으로 노트를 만들고, 화자 구분도 Transcribe(최대 10명) 것을 쓴다.
+보정 효과(영어 용어 복원, 표기 통일)는 없어지지만 파이프라인은 완전히 동작하고, 공개셋 CER
+기준으로 Transcribe는 4.34%로 2위다.

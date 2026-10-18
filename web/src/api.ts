@@ -63,6 +63,8 @@ export interface TurnsResponse {
    * corrected transcript and a raw one deserve different trust.
    */
   refined: boolean;
+  /** Raw because the second engine failed, as opposed to being switched off. */
+  refineFailed?: boolean;
 }
 
 export interface MeetingSummary {
