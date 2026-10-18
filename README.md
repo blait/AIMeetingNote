@@ -37,6 +37,16 @@
 **계정**
 - 자체 회원가입 없음. 관리자가 계정을 만들어 임시 비밀번호를 직접 전달한다.
 - 로그인 후 비밀번호 변경, 관리자용 사용자·팀 관리 화면.
+- 매 요청마다 계정 상태와 팀을 Cognito에서 다시 읽는다. 계정을 비활성화·삭제하거나 팀에서 빼면
+  다음 요청부터 바로 반영된다(로그인 토큰이 남아 있어도).
+
+**AI 에이전트 연결 (MCP)**
+- Claude Code·Cursor·Claude Desktop 같은 AI 에이전트가 **내가 볼 수 있는** 미팅노트와 전사문을
+  조회한다. 읽기 전용.
+- 웹에서 연결 키를 발급받아 에이전트 설정에 붙여 넣으면 끝. 키 유효기간은 30/90/365일.
+- 도구 4개: `list_meetings`(최신순 목록), `search_meetings`(제목·노트 검색), `get_meeting_note`,
+  `get_meeting_transcript`(화자별 전사문, 길면 나눠서).
+- 키를 폐기하거나, 팀에서 빠지거나, 비밀번호를 바꾸면 에이전트는 다음 요청부터 바로 볼 수 없다.
 
 **처리 상태**
 - `업로드 → 음성 인식 → 정밀 전사 → 보정·노트 작성` 4단계를 진행률 바로 표시한다.
@@ -78,14 +88,34 @@
 메일 발송은 쓰지 않는다. Cognito 기본 발신자는 Gmail이 버리고 SES는 도메인 DKIM이 필요해서,
 초대 정보를 직접 전달하는 방식으로 정착했다.
 
+### AI 에이전트에 연결하기
+
+1. 우측 상단 `⋯` → **AI 에이전트 연결**.
+2. 키 이름(예: 「회사 노트북 Claude Code」), 유효기간, **현재 비밀번호**를 넣고 **키 발급**.
+   비밀번호를 다시 묻는 이유: 로그인 세션은 8시간이지만 키는 1년까지 가므로, 세션만 탈취돼서는
+   키를 만들 수 없어야 한다.
+3. 발급 화면에서 쓰는 에이전트의 설정을 **복사**한다. 키는 이 화면에서 한 번만 보인다(서버에는
+   해시만 남는다).
+   - **Claude Code** — 터미널에 붙여 넣는다:
+     `claude mcp add --scope user --transport http meeting-notes <URL> --header "Authorization: Bearer <키>"`
+   - **Cursor·VS Code 등** — `mcp.json`에 붙여 넣는다.
+   - **Claude Desktop** — `claude_desktop_config.json`에 붙여 넣는다(`mcp-remote` 경유, Node.js 필요).
+4. 에이전트에게 묻는다: 「지난주 Redis 관련 회의에서 정한 거 정리해줘」,
+   「CDP 킥오프 회의 액션아이템 중 내 담당만 뽑아줘」.
+
+키 목록에서 마지막 사용 시각을 보고, 쓰지 않는 키는 **폐기**한다. 키는 비밀번호처럼 다루고 저장소에
+커밋하지 않는다(`--scope user`가 키를 프로젝트 밖에 두는 이유다).
+
 ---
 
 ## 아키텍처
 
 ```
 브라우저 ──HTTPS──> CloudFront ─┬─ default → S3 (정적 SPA)       [OAC, 퍼블릭 차단]
-                                └─ /api/*  → Lambda Function URL [AWS_IAM + OAC]
-                                              └─ X-Id-Token 검증
+                                ├─ /api/*  → Lambda Function URL [AWS_IAM + OAC]
+                                │             └─ X-Id-Token 검증
+AI 에이전트 ──HTTPS──────────────┘─ /mcp     → Lambda Web Function [IamAuth + OAC always-amz-auth]
+                                              └─ Authorization: Bearer <연결 키> 검증
 
 Cognito Hosted UI (로그인 — AWS 관리 도메인)
 
@@ -118,6 +148,12 @@ origin 요청에 직접 서명하면서 뷰어의 `Authorization` 헤더를 덮�
 지원하지 않으므로 프런트가 `x-amz-content-sha256`을 직접 채운다. 빠뜨리면 모든 변경 요청이
 `InvalidSignatureException`이 된다.
 
+**MCP는 Function URL이 아니라 Lambda Web Function이다.** MCP 클라이언트는 모든 메시지를 POST로
+보내는데, OAC 뒤의 Function URL은 POST마다 클라이언트가 본문 해시를 보내야 한다 — 고정 헤더만
+설정할 수 있는 에이전트로는 불가능하다. Web Function 원본에서는 CloudFront가 본문을
+`UNSIGNED-PAYLOAD`로 대신 서명하고 뷰어의 `Authorization` 헤더를 그대로 넘긴다. 엔드포인트는
+`IamAuth`이고 리소스 정책이 이 배포만 허용하므로 Function URL과 같은 수준으로 잠겨 있다.
+
 **Step Functions 대신 EventBridge.** Step Functions에는 Transcribe용 `.sync` 통합이 없어서 결국
 폴링 루프를 손으로 짜게 된다. `Transcribe Job State Change`가 네이티브 완료 신호이고 실패 시
 사유까지 실어 준다. 단 이 이벤트는 **best-effort 전달**이므로 `ReaperFn`이 필수 보정 장치다
@@ -138,10 +174,11 @@ JSON이 수백 KB로 DynamoDB 400KB 항목 한계를 넘는다.
 | 구성요소 | 사양 |
 |---|---|
 | S3 | 2개 버킷(정적 사이트, 데이터). 모두 `BLOCK_ALL`, SSE-S3, HTTPS 강제 |
-| CloudFront | PriceClass 200(서울 포함), OAC 2개, `errorResponses` 없음 |
+| CloudFront | PriceClass 200(서울 포함), OAC 3개(S3, API, MCP), `errorResponses` 없음 |
 | DynamoDB | 단일 테이블, on-demand, PK `pk` / SK `sk`, GSI1(팀·시각), TTL, PITR 35일 |
 | Cognito | 사용자 풀(자체가입 차단), Hosted UI(CLASSIC), 팀 = `team-*` 그룹, 관리자 = `admins` |
 | Lambda | 6개 · Node 22 · ARM64 · 로그 보존 14일 |
+| Lambda Web Function | MCP 서버 1개 · nodejs24.x · 초당 100요청 상한 · 실행 환경 최대 2개 |
 | Transcribe | batch, `ko-KR`, `ShowSpeakerLabels`, 최대 10명 |
 | Bedrock | `global.anthropic.claude-sonnet-5` (Converse API) |
 | GPU 서버 | g5.xlarge (A10G 22GB) 1대 상주, NVIDIA Nemotron 3.5 ASR + Nemotron 3 Diarization (NeMo) |
@@ -300,7 +337,12 @@ bash scripts/verify-deployed.sh          # 보안 경계 검사
 python3 scripts/verify-template.py       # 합성된 템플릿 검사
 COGNITO_ID_TOKEN=<admin token> MEETING_ID=<id> \
   bash scripts/verify-team-isolation.sh  # 팀 격리 (임시 계정 생성·삭제)
+.venv/bin/python scripts/verify-mcp-isolation.py   # MCP 격리 32항목 (임시 계정·팀·합성 회의)
 ```
+
+`verify-mcp-isolation.py`는 키 발급부터 에이전트 호출까지 실제 경로로 확인한다: 남의 회의·위조한
+"나만 보기" 그룹으로는 아무것도 안 보이고, 팀 제외·키 폐기·만료·계정 비활성화·비밀번호 변경·같은
+이메일 재가입 어느 경우든 다음 호출이 바로 거부된다. 로그에 키가 남지 않는지도 본다.
 
 ---
 
@@ -315,6 +357,7 @@ COGNITO_ID_TOKEN=<admin token> MEETING_ID=<id> \
 | 보정 전사문 | S3 `transcripts/<meetingId>/reconciled.{json,md}` |
 | 노트 | S3 `notes/<meetingId>/note.md` |
 | 메타데이터·상태 | DynamoDB (본문 없음, 키와 500자 프리뷰만) |
+| AI 에이전트 연결 키 | DynamoDB — SHA-256 해시만. 평문은 발급 응답에 한 번만 |
 | 업로드 전 녹음 | 브라우저 IndexedDB (업로드 확인 후 삭제) |
 
 버킷은 퍼블릭 차단이고 presigned GET도 쓰지 않는다. 모든 읽기가 API Lambda를 거치며 거기서 팀
@@ -338,6 +381,10 @@ COGNITO_ID_TOKEN=<admin token> MEETING_ID=<id> \
   잊은 17.5시간짜리 녹음이 `Internal Failure`로 실패한 적이 있다(한도 초과로 추정).
 - **Bedrock 과부하 시 노트 생성이 실패할 수 있다.** `ServiceUnavailableException`은 재시도하지만
   모델이 장시간 불안정하면 미팅이 `FAILED`가 된다. UI의 「노트 재생성」으로 다시 시도한다.
+- **에이전트로 보낸 회의 내용은 그 에이전트의 모델로 간다.** 연결 키를 쓰는 순간 노트와 전사문이
+  사용자의 에이전트(와 그 모델 제공자)에게 전달된다. 회사 정책상 외부 모델에 보내면 안 되는
+  회의라면 키를 발급하지 않는다. 문제가 생기면 엔드포인트의 `RateLimit`을 0으로 바꿔 전체를
+  즉시 막을 수 있다.
 - **관리자는 팀 배정을 바꿀 수 있으므로 사실상 모든 팀 노트를 볼 수 있다.** 다만 "나만 보기"
   노트는 관리자도 볼 수 없다(검증 완료).
 

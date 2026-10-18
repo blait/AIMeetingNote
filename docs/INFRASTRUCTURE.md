@@ -1,7 +1,8 @@
 # 인프라 구성 가이드
 
-`npm run deploy` 하나로 Transcribe 기반 파이프라인이 완전히 동작한다. 이 문서는 그 위에
-**정밀 전사용 GPU 서버**를 올리는 방법과, 그 과정에서 실제로 부딪힌 실패들을 정리한다.
+`npm run deploy` 하나로 Transcribe 기반 파이프라인과 AI 에이전트 연결(MCP)이 완전히 동작한다.
+이 문서는 그 위에 **정밀 전사용 GPU 서버**를 올리는 방법과, 그 과정에서 실제로 부딪힌 실패들을
+정리한다. MCP 쪽 구조와 시행착오는 [9장](#9-ai-에이전트-연결-mcp--lambda-web-function)에 있다.
 
 실패 목록을 남기는 이유는 하나다 — 이 구성을 다시 만들 때 같은 곳에서 멈추지 않도록 하기
 위해서다. 대부분은 문서만 읽고는 예측할 수 없고, 로그를 보고서야 알 수 있었다.
@@ -524,3 +525,69 @@ QWEN_SERVER_TAG= npm run deploy
 이 경우 Transcribe 전사문만으로 노트를 만들고, 화자 구분도 Transcribe(최대 10명) 것을 쓴다.
 보정 효과(영어 용어 복원, 표기 통일)는 없어지지만 파이프라인은 완전히 동작하고, 공개셋 CER
 기준으로 Transcribe는 4.34%로 2위다.
+
+---
+
+## 9. AI 에이전트 연결 (MCP) — Lambda Web Function
+
+`npm run deploy`에 포함되어 있다. 따로 만들 것은 없다. 여기에는 왜 이런 모양인지와, 만들면서 걸린
+것들을 적는다.
+
+### 왜 Function URL이 아닌가
+
+MCP 클라이언트(Streamable HTTP)는 모든 메시지를 POST로 보낸다. 그런데 CloudFront OAC 뒤의 Lambda
+Function URL은 POST마다 **클라이언트가** `x-amz-content-sha256`(본문의 SHA-256)을 보내야 받아
+준다. 웹 UI는 그걸 계산해서 보내지만(`web/src/api.ts`), 에이전트 설정에는 고정 헤더밖에 못 넣는다.
+
+Lambda Web Function 원본은 다르다(OAC `SigningBehavior: always-amz-auth`):
+
+- CloudFront가 POST를 `UNSIGNED-PAYLOAD`로 서명한다. 클라이언트는 해시를 보내지 않아도 된다.
+- 뷰어의 `Authorization` 헤더를 덮어쓰지 않는다(CloudFront 서명은 별도 헤더로 간다). 그래서 표준
+  `Authorization: Bearer <키>`를 그대로 쓴다. 웹 API가 `X-Id-Token`을 쓰는 이유가 여기선 없다.
+- 엔드포인트는 `IamAuth`, 리소스 정책은 `cloudfront.amazonaws.com` + `aws:SourceArn`=이 배포만.
+  도메인은 인터넷에서 보이지만 서명 없이는 403 — Function URL과 같은 수준이다.
+
+본 스택에 넣기 전에 시험용 스택으로 확인한 것: 직접 호출 403, CloudFront 경유 POST(해시 헤더 없이)
+200에 Bearer 헤더 그대로 도착, 200KB 본문 손실 없음, 코드 교체 중 1초 간격 요청 58회 실패 0,
+이전 리비전 자동 삭제, `cdk destroy` 깨끗.
+
+### 연결 키의 수명
+
+| 시점 | 무엇이 일어나나 |
+|---|---|
+| 발급 | 현재 비밀번호 재확인 후 `mtn_` + 32바이트 난수. DynamoDB에는 SHA-256만(`pk MCPKEY#<hash>`) |
+| 사용 | 매 요청: 키 조회(강한 일관성) → 만료 확인 → Cognito `AdminGetUser`(활성·같은 `sub`) → 실시간 팀 |
+| 폐기 | 항목 삭제 → 다음 요청 403 |
+| 만료 | 다음 요청 403. 일주일 뒤 TTL로 항목 정리 |
+| 비밀번호 변경 / 관리자의 계정 삭제 | 그 사용자의 키 전부 폐기 |
+| 같은 이메일로 재가입 | 새 계정은 `sub`가 달라 예전 키가 안 붙는다 |
+
+**긴급 차단**: 엔드포인트 `ThrottleConfig.RateLimit`을 0으로 → 모든 요청 거부. 키를 하나하나
+지울 필요 없이 기능 전체가 멈춘다(`infra/lib/web-function.ts`의 `rateLimit`).
+
+### 응답 코드는 클라이언트가 하는 일에 맞췄다
+
+- **401은 키를 아예 안 보냈을 때만.** 여러 클라이언트가 401을 받으면 OAuth 흐름을 시작하는데,
+  OAuth 메타데이터가 없으니 막다른 길이다. 키를 안 보낸 경우라면 어차피 OAuth로도 못 고친다.
+- **403은 보낸 키가 안 될 때 전부**(모름·만료·폐기·비활성·재가입). 한 가지 메시지라 어느
+  경우인지 떠볼 수 없다.
+- **503은 DynamoDB·Cognito가 답을 못 할 때.** 접근은 거부하되 키가 나쁘다고 하지 않는다.
+
+### 겪은 것들
+
+| 문제 | 원인 | 해결 |
+|---|---|---|
+| POST가 전부 403 (설계 단계에서 발견) | Function URL + OAC는 클라이언트가 본문 해시를 보내야 함 | Web Function + `always-amz-auth` |
+| CDK 자산 버킷을 코드 위치로 못 씀 | Lambda 서비스가 직접 읽는데, 그 버킷은 AWS 관리형 KMS 키(`aws/s3`) — 지원 안 됨 | 전용 버킷(SSE-S3, 버저닝, `revision/*`만 허용하는 정책) |
+| `CfnResource`끼리 순서가 안 잡힘 | CDK 2.268에 L1이 없어 참조로 의존성을 못 만듦 | 이름으로 넘기고 `addDependency`. 리비전은 버킷 정책·역할·로그 그룹 뒤 |
+| MCP SDK 1.x가 새 클라이언트와 안 맞음 | 2026-07-28 개정판이 초기화 단계를 없앰. 1.x는 2025판까지 | v2(`@modelcontextprotocol/server` + `node`) — 신·구 클라이언트 모두 |
+| 검사 스크립트가 도구 응답을 못 읽음 | 2025판 요청에는 서버가 SSE 한 덩어리로 답함 | 검사 쪽이 SSE도 읽게(실제 클라이언트는 원래 둘 다 읽음) |
+| 무엇을 확인해야 "됐다"고 할 수 있나 | 서버가 기동에 실패해도 리비전은 Active로 보임 | 배포 후 `platform.initReport`의 `status: success` 확인 + `verify-deployed.sh` |
+
+### 확인 방법
+
+```bash
+bash scripts/verify-deployed.sh                    # /mcp 경계 5개 포함 13개
+python3 scripts/verify-template.py                 # always-amz-auth는 웹함수 origin에만 등 46개
+.venv/bin/python scripts/verify-mcp-isolation.py   # 키 발급~에이전트 호출 32개, 임시 데이터만
+```

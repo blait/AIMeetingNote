@@ -9,6 +9,7 @@ import {
   AdminAddUserToGroupCommand,
   AdminCreateUserCommand,
   AdminDeleteUserCommand,
+  AdminGetUserCommand,
   AdminInitiateAuthCommand,
   AdminListGroupsForUserCommand,
   AdminRemoveUserFromGroupCommand,
@@ -21,14 +22,21 @@ import {
   ListUsersCommand,
   NotAuthorizedException,
   UsernameExistsException,
+  UserNotFoundException,
 } from '@aws-sdk/client-cognito-identity-provider';
 import { randomBytes } from 'node:crypto';
-import { ADMIN_GROUP, PERSONAL_TEAM_PREFIX, personalTeam, TEAM_GROUP_PREFIX } from './auth';
+import { ADMIN_GROUP, PERSONAL_TEAM_PREFIX, personalTeam, TEAM_GROUP_PREFIX } from './teams';
 
 const cognito = new CognitoIdentityProviderClient({});
 const USER_POOL_ID = process.env.USER_POOL_ID!;
 
 export class UserError extends Error {}
+
+/** The account is gone, disabled, or now belongs to someone else: deny, don't retry. */
+export class AccountUnavailable extends Error {}
+
+/** Cognito could not answer. Deny for now, but say so as an outage, not a refusal. */
+export class IdentityLookupFailed extends Error {}
 
 export interface ManagedUser {
   username: string;
@@ -74,7 +82,7 @@ export async function listTeamGroups(): Promise<string[]> {
   return teams.sort();
 }
 
-async function groupsOf(username: string): Promise<{ teams: string[]; isAdmin: boolean }> {
+export async function groupsOf(username: string): Promise<{ teams: string[]; isAdmin: boolean }> {
   const res = await cognito.send(
     new AdminListGroupsForUserCommand({ UserPoolId: USER_POOL_ID, Username: username, Limit: 60 }),
   );
@@ -95,36 +103,48 @@ async function groupsOf(username: string): Promise<{ teams: string[]; isAdmin: b
 }
 
 /**
- * A caller's teams as Cognito holds them right now, not as their token remembers
- * them.
+ * Who a caller is right now — not as their token or key remembers them.
  *
- * Group membership is baked into the ID token at sign-in, so a user added to a
- * team keeps seeing the old list until they log out and back in — not something
- * they should have to know.
+ * The account must still exist, be enabled, and carry the same `sub`; teams and
+ * admin rights are read live. Anything else throws, and nothing falls back.
  *
- * Deliberately uncached. This answer decides which meetings a caller may read,
- * edit, and delete, so a stale copy is not a stale *view* — it is access that
- * should already have been revoked. An earlier 30-second cache here meant that
- * removing someone from a team left them with full rights, delete included, for
- * the rest of the window; it was reproducible 40 times out of 40 against the
- * deployed API and it cost a real meeting record. One `AdminListGroupsForUser`
- * per request is far cheaper than that.
+ * Group membership is baked into the ID token at sign-in, so a token alone would
+ * keep a removed member in their old teams for up to eight hours, and a key for
+ * months. Two earlier versions got this wrong in opposite directions:
+ *
+ *  - A 30-second cache left someone removed from a team with full rights, delete
+ *    included, for the rest of the window. Reproduced 40 times out of 40 against
+ *    the deployed API; it cost a real meeting record. Hence no cache at all.
+ *  - When the lookup failed, the old `liveTeams` returned the token's own list on
+ *    the theory that a snapshot can only grant less. It can grant more: a deleted
+ *    user's lookup fails, so they kept every team their token listed — removed
+ *    ones included — and a disabled user's lookup succeeds, so they kept
+ *    everything. Hence `AdminGetUser`, and refusal instead of a fallback.
+ *
+ * The `sub` comparison matters for keys: deleting a user and inviting the same
+ * email again creates a new account with a new `sub`, which must not inherit the
+ * old one's keys.
  */
-export async function liveTeams(caller: {
+export async function liveIdentity(user: {
   sub: string;
   email?: string;
-  teams: string[];
-}): Promise<string[]> {
+}): Promise<{ teams: string[]; isAdmin: boolean }> {
+  const username = user.email ?? user.sub;
   try {
-    const { teams } = await groupsOf(caller.email ?? caller.sub);
+    const got = await cognito.send(
+      new AdminGetUserCommand({ UserPoolId: USER_POOL_ID, Username: username }),
+    );
+    if (!got.Enabled) throw new AccountUnavailable('Account disabled');
+    const sub = got.UserAttributes?.find((a) => a.Name === 'sub')?.Value;
+    if (sub !== user.sub) throw new AccountUnavailable('Account no longer matches');
+
+    const { teams, isAdmin } = await groupsOf(username);
     // The personal team is implicit and never a Cognito group.
-    return [...teams, personalTeam(caller.sub)];
+    return { teams: [...teams, personalTeam(user.sub)], isAdmin };
   } catch (err) {
-    // A lookup failure must not break the session. The token's claim is a sign-in
-    // snapshot, so falling back to it can only ever grant less than the live
-    // answer for a revoked member — the safe direction to fail.
-    console.warn(`Could not read live groups: ${(err as Error).message}`);
-    return caller.teams;
+    if (err instanceof AccountUnavailable) throw err;
+    if (err instanceof UserNotFoundException) throw new AccountUnavailable('Account not found');
+    throw new IdentityLookupFailed((err as Error).message);
   }
 }
 
@@ -343,10 +363,46 @@ export async function removeFromAdmins(username: string): Promise<void> {
   );
 }
 
-export async function deleteUser(username: string): Promise<void> {
+/** Deletes the account and returns the `sub` it had, so its keys can go with it. */
+export async function deleteUser(username: string): Promise<string | undefined> {
+  const got = await cognito.send(
+    new AdminGetUserCommand({ UserPoolId: USER_POOL_ID, Username: username }),
+  );
   await cognito.send(
     new AdminDeleteUserCommand({ UserPoolId: USER_POOL_ID, Username: username }),
   );
+  return got.UserAttributes?.find((a) => a.Name === 'sub')?.Value;
+}
+
+/**
+ * Proof of knowledge: throws unless `password` is the account's current one.
+ *
+ * Shared by the password change and key creation, which both have to resist a
+ * stolen ID token — on its own a token would be enough to lock the owner out, or
+ * to mint a key that outlives the token by a year.
+ */
+export async function verifyOwnPassword(username: string, password: string): Promise<void> {
+  if (!password) throw new UserError('현재 비밀번호를 입력해 주세요');
+  try {
+    const auth = await cognito.send(
+      new AdminInitiateAuthCommand({
+        UserPoolId: USER_POOL_ID,
+        ClientId: process.env.USER_POOL_CLIENT_ID_FOR_AUTH!,
+        AuthFlow: 'ADMIN_USER_PASSWORD_AUTH',
+        AuthParameters: { USERNAME: username, PASSWORD: password },
+      }),
+    );
+    // A user still on a temporary password lands here, which is fine: knowing it
+    // is the proof. Any other challenge means more is required than we can check.
+    if (auth.ChallengeName && auth.ChallengeName !== 'NEW_PASSWORD_REQUIRED') {
+      throw new UserError(`추가 인증이 필요합니다 (${auth.ChallengeName})`);
+    }
+  } catch (err) {
+    if (err instanceof NotAuthorizedException) {
+      throw new UserError('현재 비밀번호가 올바르지 않습니다');
+    }
+    throw err;
+  }
 }
 
 /**
@@ -372,28 +428,9 @@ export async function changeOwnPassword(args: {
     throw new UserError('새 비밀번호가 현재 비밀번호와 같습니다');
   }
 
-  // Proof of knowledge: the caller must know the existing password.
-  try {
-    const auth = await cognito.send(
-      new AdminInitiateAuthCommand({
-        UserPoolId: USER_POOL_ID,
-        ClientId: process.env.USER_POOL_CLIENT_ID_FOR_AUTH!,
-        AuthFlow: 'ADMIN_USER_PASSWORD_AUTH',
-        AuthParameters: { USERNAME: args.username, PASSWORD: args.currentPassword },
-      }),
-    );
-
-    // A user still on a temporary password lands here; setting it permanently
-    // below resolves the challenge, so this is not an error.
-    if (auth.ChallengeName && auth.ChallengeName !== 'NEW_PASSWORD_REQUIRED') {
-      throw new UserError(`추가 인증이 필요합니다 (${auth.ChallengeName})`);
-    }
-  } catch (err) {
-    if (err instanceof NotAuthorizedException) {
-      throw new UserError('현재 비밀번호가 올바르지 않습니다');
-    }
-    throw err;
-  }
+  // The caller must know the existing password; setting a new one permanently
+  // below also resolves a pending temporary-password challenge.
+  await verifyOwnPassword(args.username, args.currentPassword);
 
   try {
     await cognito.send(

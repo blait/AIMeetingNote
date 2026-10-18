@@ -17,7 +17,9 @@ import {
   RemovalPolicy,
 } from 'aws-cdk-lib';
 import { Construct } from 'constructs';
+import { buildSync } from 'esbuild';
 import * as path from 'node:path';
+import { WebFunction } from './web-function';
 
 const API_DIR = path.join(__dirname, '..', '..', 'api');
 const WEB_DIST = path.join(__dirname, '..', '..', 'web', 'dist');
@@ -284,6 +286,8 @@ export class MeetingSttStack extends cdk.Stack {
           'cognito-idp:AdminAddUserToGroup',
           'cognito-idp:AdminRemoveUserFromGroup',
           'cognito-idp:AdminListGroupsForUser',
+          // liveIdentity: refuses deleted and disabled accounts on every request.
+          'cognito-idp:AdminGetUser',
           'cognito-idp:ListUsers',
           'cognito-idp:ListGroups',
           'cognito-idp:CreateGroup',
@@ -299,6 +303,78 @@ export class MeetingSttStack extends cdk.Stack {
     const apiUrl = apiFn.addFunctionUrl({ authType: lambda.FunctionUrlAuthType.AWS_IAM });
 
     // ------------------------------------------------------------- CloudFront
+    // ------------------------------------------------------------------- MCP
+    // Lets an AI agent read the meetings a user can read, using a key the user
+    // issues in the UI. A Web Function rather than a second Function URL: an MCP
+    // client cannot send the body hash a Function URL behind OAC demands on every
+    // POST — see lib/web-function.ts.
+    const mcp = new WebFunction(this, 'Mcp', {
+      functionName: `${this.stackName}-mcp`,
+      code: s3deploy.Source.asset(API_DIR, {
+        // Hash the bundle, not the directory: the server pulls in ../lib, and a
+        // change there alone must still produce a new revision.
+        assetHashType: cdk.AssetHashType.OUTPUT,
+        bundling: {
+          image: cdk.DockerImage.fromRegistry('public.ecr.aws/docker/library/node:24-slim'),
+          local: {
+            tryBundle(outputDir: string) {
+              buildSync({
+                entryPoints: [path.join(API_DIR, 'src', 'mcp', 'server.ts')],
+                outfile: path.join(outputDir, 'index.js'),
+                bundle: true,
+                platform: 'node',
+                target: 'node24',
+                format: 'cjs',
+                minify: true,
+                legalComments: 'none',
+                logLevel: 'warning',
+              });
+              return true;
+            },
+          },
+        },
+      }),
+      timeout: Duration.seconds(60),
+      environment: {
+        TABLE_NAME: table.tableName,
+        DATA_BUCKET: dataBucket.bucketName,
+        USER_POOL_ID: userPool.userPoolId,
+      },
+      statements: [
+        new iam.PolicyStatement({
+          actions: ['dynamodb:GetItem', 'dynamodb:Query'],
+          resources: [table.tableArn, `${table.tableArn}/index/gsi1`],
+        }),
+        // Only a key's `lastUsedAt`. The server never writes a meeting.
+        new iam.PolicyStatement({
+          actions: ['dynamodb:UpdateItem'],
+          resources: [table.tableArn],
+          conditions: { 'ForAllValues:StringLike': { 'dynamodb:LeadingKeys': ['MCPKEY#*'] } },
+        }),
+        new iam.PolicyStatement({
+          actions: ['s3:GetObject'],
+          resources: [dataBucket.arnForObjects('notes/*'), dataBucket.arnForObjects('transcripts/*')],
+        }),
+        // liveIdentity: the key owner's account and teams, read on every request.
+        new iam.PolicyStatement({
+          actions: ['cognito-idp:AdminGetUser', 'cognito-idp:AdminListGroupsForUser'],
+          resources: [userPool.userPoolArn],
+        }),
+      ],
+    });
+    // Web Function origins need the viewer's Authorization in the cache policy to
+    // forward it at all. Max TTL 1 s only because CloudFront refuses header keys
+    // when every TTL is 0; the server sends `no-store`, and POSTs are never cached.
+    const mcpCachePolicy = new cloudfront.CachePolicy(this, 'McpCachePolicy', {
+      comment: 'MCP: forward Authorization, cache nothing',
+      headerBehavior: cloudfront.CacheHeaderBehavior.allowList('Authorization'),
+      minTtl: Duration.seconds(0),
+      defaultTtl: Duration.seconds(0),
+      maxTtl: Duration.seconds(1),
+      enableAcceptEncodingGzip: true,
+      enableAcceptEncodingBrotli: true,
+    });
+
     const distribution = new cloudfront.Distribution(this, 'Dist', {
       comment: 'meeting-stt: the only public entry point',
       defaultRootObject: 'index.html',
@@ -321,6 +397,16 @@ export class MeetingSttStack extends cdk.Stack {
           originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
           viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
         },
+        // After /api/*, never before: CDK numbers origins in this order, and
+        // shifting /api/*'s number would replace its OAC and invoke permission.
+        '/mcp': {
+          origin: mcp.origin(),
+          allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
+          cachePolicy: mcpCachePolicy,
+          // The endpoint routes on its own Host; the viewer's would 404.
+          originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+          viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
+        },
       },
       // Deliberately no errorResponses. They apply distribution-wide, so the
       // usual SPA rewrite (403 -> /index.html with status 200) would also
@@ -331,6 +417,9 @@ export class MeetingSttStack extends cdk.Stack {
     // CDK adds a `lambda:InvokeFunctionUrl` grant for the CloudFront service
     // principal, but the documented setup also requires `lambda:InvokeFunction`.
     // Without it the origin request is signed correctly and still comes back 403.
+    // Admits this distribution and nothing else to the MCP endpoint.
+    mcp.allowDistribution(distribution);
+
     new lambda.CfnPermission(this, 'ApiFnCloudFrontInvoke', {
       action: 'lambda:InvokeFunction',
       functionName: apiFn.functionName,
@@ -630,5 +719,13 @@ export class MeetingSttStack extends cdk.Stack {
       description: 'Must return 403 when called directly — CloudFront-only',
     });
     new cdk.CfnOutput(this, 'ReaperFunctionName', { value: reaperFn.functionName });
+    new cdk.CfnOutput(this, 'McpUrl', {
+      value: `https://${distribution.distributionDomainName}/mcp`,
+      description: 'What an agent connects to, with Authorization: Bearer <key>',
+    });
+    new cdk.CfnOutput(this, 'McpEndpointDomain', {
+      value: mcp.endpointDomainName,
+      description: 'Must return 403 when called directly — CloudFront-only',
+    });
   }
 }

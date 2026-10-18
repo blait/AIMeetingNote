@@ -13,24 +13,11 @@
  */
 import { CognitoJwtVerifier } from 'aws-jwt-verify';
 import { userPoolClientId } from './runtime-config';
+import { ADMIN_GROUP, PERSONAL_TEAM_PREFIX, personalTeam, TEAM_GROUP_PREFIX } from './teams';
+
+export { ADMIN_GROUP, PERSONAL_TEAM_PREFIX, personalTeam, TEAM_GROUP_PREFIX };
 
 type Verifier = ReturnType<typeof CognitoJwtVerifier.create>;
-
-/** Groups with this prefix are teams; anything else is a role. */
-export const TEAM_GROUP_PREFIX = 'team-';
-
-/**
- * Reserved namespace for per-user private teams.
- *
- * A team id starting with this is derived from a Cognito `sub` and must never be
- * satisfiable by group membership: `sub`s appear in API responses, so anyone able
- * to create a group could otherwise name it `team-personal-<sub>`, join it, and
- * read that user's "나만 보기" meetings.
- */
-export const PERSONAL_TEAM_PREFIX = 'personal-';
-
-/** Membership of this group unlocks the user-management routes. */
-export const ADMIN_GROUP = 'admins';
 
 /**
  * Held at module scope so the cached JWKS survives across invocations. Built
@@ -54,12 +41,12 @@ export interface Caller {
   sub: string;
   email?: string;
   /**
-   * Teams the caller's token claims. Never empty.
+   * The caller's teams. Never empty.
    *
-   * Read from the token's `cognito:groups` claim, which is a snapshot from when
-   * the token was issued: a team added since then is absent, and a team removed
-   * since then is still listed. So this is a fallback, not the authority —
-   * `liveTeams()` re-reads Cognito and is what every team decision goes through.
+   * `authenticate()` fills this from the token's `cognito:groups` claim, a
+   * snapshot from sign-in: a team added since is absent and a team removed since
+   * is still listed. The router replaces it with the live answer from
+   * `liveIdentity()` before any route runs, so routes only ever see current teams.
    */
   teams: string[];
   /** Where new meetings land. */
@@ -69,15 +56,6 @@ export interface Caller {
 
 export class Unauthorized extends Error {}
 export class Forbidden extends Error {}
-
-/**
- * A user in no team still needs somewhere to put their meetings, so they get a
- * private team keyed by their own `sub`. Nobody else can ever be in it, which
- * makes "not shared" the default rather than something to remember to configure.
- */
-export function personalTeam(sub: string): string {
-  return `${PERSONAL_TEAM_PREFIX}${sub}`;
-}
 
 export async function authenticate(
   headers: Record<string, string | undefined>,
@@ -102,8 +80,8 @@ export async function authenticate(
     .map((g) => g.slice(TEAM_GROUP_PREFIX.length))
     .filter(Boolean)
     // No group can confer a personal team — see PERSONAL_TEAM_PREFIX. Filtered on
-    // this path too, not only in `groupsOf`, so the fallback used when the Cognito
-    // lookup fails cannot be the way in.
+    // this path too, not only in `groupsOf`, so the token snapshot cannot be the
+    // way in either.
     .filter((t) => !t.startsWith(PERSONAL_TEAM_PREFIX))
     .sort();
 

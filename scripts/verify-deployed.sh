@@ -20,6 +20,8 @@ SITE_URL=$(out SiteUrl)
 FURL=$(out ApiFunctionUrl)
 SITE_BUCKET=$(out SiteBucket)
 DATA_BUCKET=$(out DataBucket)
+MCP_URL=$(out McpUrl)
+MCP_ENDPOINT=https://$(out McpEndpointDomain)
 DIST_HOST=${SITE_URL#https://}
 
 pass=0
@@ -45,6 +47,19 @@ check "API rejects requests with no token" "$(status "$SITE_URL/api/meetings")" 
 check "API rejects a malformed token" \
   "$(status -H 'X-Id-Token: not.a.jwt' "$SITE_URL/api/meetings")" 401
 check "static site is reachable via CloudFront" "$(status "$SITE_URL/")" 200
+
+# The MCP endpoint is IamAuth behind its own OAC, so the same holds for it. A
+# well-formed key must not get past the endpoint directly either: the key is an
+# application credential, CloudFront's signature is the network one.
+MCP_BODY='{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+mcp() { status -X POST -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' -d "$MCP_BODY" "$@"; }
+FAKE_KEY="mtn_$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=' | cut -c1-43)"
+check "MCP endpoint rejects direct calls" "$(mcp "$MCP_ENDPOINT/mcp")" 403
+check "MCP endpoint rejects direct calls even with a key" \
+  "$(mcp -H "Authorization: Bearer $FAKE_KEY" "$MCP_ENDPOINT/mcp")" 403
+check "MCP asks for a key when none is sent" "$(mcp "$MCP_URL")" 401
+check "MCP rejects an unknown key" "$(mcp -H "Authorization: Bearer $FAKE_KEY" "$MCP_URL")" 403
+check "MCP serves POST only" "$(status -H "Authorization: Bearer $FAKE_KEY" "$MCP_URL")" 405
 
 # Neither bucket may serve anything anonymously.
 check "site bucket denies anonymous reads" \

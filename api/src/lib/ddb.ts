@@ -8,6 +8,7 @@ import {
   QueryCommand,
   UpdateCommand,
 } from '@aws-sdk/lib-dynamodb';
+import { personalTeam } from './teams';
 
 export const TABLE = process.env.TABLE_NAME!;
 
@@ -149,7 +150,7 @@ export const keys = {
 
 /** All teams a meeting is visible to, tolerating records written before `teams`. */
 export function teamsOfMeeting(meeting: MeetingItem): string[] {
-  const primary = meeting.teamId ?? `personal-${meeting.owner}`;
+  const primary = meeting.teamId ?? personalTeam(meeting.owner);
   const all = meeting.teams?.length ? meeting.teams : [primary];
   return [...new Set([primary, ...all])];
 }
@@ -278,6 +279,66 @@ export async function listMeetingsForTeams(
   }
 
   return [...meetings.values()].sort((a, b) => a.startUtc.localeCompare(b.startUtc));
+}
+
+/**
+ * The newest meetings across teams, newest first — "the latest N", not a window.
+ *
+ * `listMeetingsForTeams` serves the calendar: one page per team in start order,
+ * which is right for two months but over a wide range drops the newest meetings
+ * first, silently. An agent asking "what did we decide last week" needs the
+ * opposite, so this reads each team newest-first, page after page, until it holds
+ * one more row than asked for or the team runs out, then merges. `truncated` says
+ * whether anything was left behind, so the caller can say so instead of implying
+ * completeness.
+ */
+export async function listRecentMeetingsForTeams(
+  teamIds: string[],
+  opts: { fromUtc: string; toUtc: string; limit: number },
+): Promise<{ meetings: MeetingItem[]; truncated: boolean }> {
+  const perTeam = await Promise.all(
+    teamIds.map(async (teamId) => {
+      const rows: Array<MeetingItem | { sk: string; meetingId: string }> = [];
+      let start: Record<string, unknown> | undefined;
+      do {
+        const res = await doc.send(
+          new QueryCommand({
+            TableName: TABLE,
+            IndexName: 'gsi1',
+            KeyConditionExpression: 'gsi1pk = :p AND gsi1sk BETWEEN :a AND :b',
+            ExpressionAttributeValues: {
+              ':p': `TEAM#${teamId}`,
+              ':a': `START#${opts.fromUtc}`,
+              ':b': `START#${opts.toUtc}`,
+            },
+            ScanIndexForward: false,
+            Limit: opts.limit + 1 - rows.length,
+            ExclusiveStartKey: start,
+          }),
+        );
+        rows.push(...((res.Items ?? []) as typeof rows));
+        start = res.LastEvaluatedKey;
+      } while (start && rows.length <= opts.limit);
+      return { rows, more: rows.length > opts.limit || Boolean(start) };
+    }),
+  );
+
+  const meetings = new Map<string, MeetingItem>();
+  const pointerIds = new Set<string>();
+  for (const row of perTeam.flatMap((t) => t.rows)) {
+    if (row.sk === 'META') meetings.set((row as MeetingItem).meetingId, row as MeetingItem);
+    else pointerIds.add(row.meetingId);
+  }
+  const missing = [...pointerIds].filter((id) => !meetings.has(id));
+  for (const m of await Promise.all(missing.map((id) => getMeeting(id)))) {
+    if (m) meetings.set(m.meetingId, m);
+  }
+
+  const newest = [...meetings.values()].sort((a, b) => b.startUtc.localeCompare(a.startUtc));
+  return {
+    meetings: newest.slice(0, opts.limit),
+    truncated: newest.length > opts.limit || perTeam.some((t) => t.more),
+  };
 }
 
 /**

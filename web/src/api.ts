@@ -67,6 +67,17 @@ export interface TurnsResponse {
   refineFailed?: boolean;
 }
 
+/** A key an AI agent uses to read the caller's notes. Never carries the key itself. */
+export interface AgentKey {
+  keyId: string;
+  name: string;
+  /** The first characters, to tell keys apart in agent configs. */
+  prefix: string;
+  createdAt: string;
+  expiresAt: string;
+  lastUsedAt?: string;
+}
+
 export interface MeetingSummary {
   meetingId: string;
   status: MeetingStatus;
@@ -241,6 +252,25 @@ export const api = {
 
   async regenerateNote(meetingId: string): Promise<void> {
     await request(`/meetings/${encodeURIComponent(meetingId)}/regenerate-note`, { method: 'POST' });
+  },
+
+  // ---- agent connection keys (MCP): the caller's own, never anyone else's ----
+
+  async agentKeys(): Promise<AgentKey[]> {
+    return (await asJson<{ keys: AgentKey[] }>(await request('/mcp-keys'))).keys;
+  },
+
+  /** The plaintext `key` is in this response and nowhere else, ever. */
+  async createAgentKey(args: {
+    name: string;
+    expiresInDays: number;
+    password: string;
+  }): Promise<AgentKey & { key: string }> {
+    return asJson(await request('/mcp-keys', { method: 'POST', body: args }));
+  },
+
+  async revokeAgentKey(keyId: string): Promise<void> {
+    await request(`/mcp-keys/${encodeURIComponent(keyId)}`, { method: 'DELETE' });
   },
 
   // ---- administration (admins group only; others get 403) ----

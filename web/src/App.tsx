@@ -12,6 +12,7 @@ import { MeetingPanel } from './components/MeetingPanel';
 import { CaptureBar } from './components/CaptureBar';
 import { PendingRecordings } from './components/PendingRecordings';
 import { AdminPanel } from './components/AdminPanel';
+import { AgentKeysPanel } from './components/AgentKeysPanel';
 import { PasswordDialog } from './components/PasswordDialog';
 import { isTerminal } from './components/StatusBadge';
 
@@ -66,6 +67,7 @@ export function App({ config }: { config: AppConfig }) {
   const [recordingsKey, setRecordingsKey] = useState(0);
   const [activeSessionId, setActiveSessionId] = useState<string>();
   const [showAdmin, setShowAdmin] = useState(false);
+  const [showAgents, setShowAgents] = useState(false);
   const [showMenu, setShowMenu] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
 
@@ -86,12 +88,17 @@ export function App({ config }: { config: AppConfig }) {
       if (e.key !== 'Escape') return;
       if (showPassword) setShowPassword(false);
       else if (showAdmin) setShowAdmin(false);
+      else if (showAgents) setShowAgents(false);
       else if (showMenu) setShowMenu(false);
       else if (showCalendar) setShowCalendar(false);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [showPassword, showAdmin, showMenu, showCalendar]);
+  }, [showPassword, showAdmin, showAgents, showMenu, showCalendar]);
+
+  // What agents connect to. From the configured origin rather than the page's, so
+  // a local dev server does not hand out its own address.
+  const mcpUrl = useMemo(() => `${new URL(config.redirectUri).origin}/mcp`, [config.redirectUri]);
 
   const refresh = useCallback(async () => {
     if (!auth.isAuthenticated) return;
@@ -263,11 +270,22 @@ export function App({ config }: { config: AppConfig }) {
                   >
                     비밀번호 변경
                   </button>
+                  <button
+                    className={showAgents ? 'on' : ''}
+                    onClick={() => {
+                      setShowAgents(!showAgents);
+                      setShowAdmin(false);
+                      setShowMenu(false);
+                    }}
+                  >
+                    AI 에이전트 연결{showAgents ? ' 닫기' : ''}
+                  </button>
                   {session?.isAdmin && (
                     <button
                       className={showAdmin ? 'on' : ''}
                       onClick={() => {
                         setShowAdmin(!showAdmin);
+                        setShowAgents(false);
                         setShowMenu(false);
                       }}
                     >
@@ -372,7 +390,9 @@ export function App({ config }: { config: AppConfig }) {
         />
 
         <section className="reader">
-          {showAdmin && session?.isAdmin ? (
+          {showAgents ? (
+            <AgentKeysPanel mcpUrl={mcpUrl} onClose={() => setShowAgents(false)} />
+          ) : showAdmin && session?.isAdmin ? (
             <AdminPanel
               currentEmail={session.email}
               onClose={() => setShowAdmin(false)}

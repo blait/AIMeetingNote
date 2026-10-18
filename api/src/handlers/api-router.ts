@@ -12,8 +12,10 @@ import { PutObjectCommand } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { InvokeCommand, LambdaClient } from '@aws-sdk/client-lambda';
 import { ulid } from 'ulid';
-import { authenticate, Forbidden, personalTeam, requireAdmin, Unauthorized } from '../lib/auth';
+import { canRead } from '../lib/access';
+import { authenticate, Forbidden, PERSONAL_TEAM_PREFIX, personalTeam, requireAdmin, Unauthorized } from '../lib/auth';
 import type { Caller } from '../lib/auth';
+import { createKey, KeyError, listKeys, revokeAllKeys, revokeKey } from '../lib/mcpKeys';
 import {
   deleteMeeting,
   deleteShares,
@@ -24,7 +26,6 @@ import {
   registerTeam,
   reindexShares,
   setMeetingTeams,
-  teamsOfMeeting,
   updateMeeting,
 } from '../lib/ddb';
 import type { MeetingItem, TimeSource } from '../lib/ddb';
@@ -32,18 +33,21 @@ import { renderDialogue } from '../lib/diarize';
 import type { DialogueTurn } from '../lib/diarize';
 import { resolveMediaFormat } from '../lib/media';
 import {
+  AccountUnavailable,
   addToAdmins,
   addToTeam,
   changeOwnPassword,
   deleteUser,
+  IdentityLookupFailed,
   inviteUser,
   listTeamGroups,
   listUsers,
-  liveTeams,
+  liveIdentity,
   removeFromAdmins,
   removeFromTeam,
   resetTemporaryPassword,
   UserError,
+  verifyOwnPassword,
 } from '../lib/users';
 import { DATA_BUCKET, getJson, getText, putText, s3 } from '../lib/s3io';
 
@@ -120,10 +124,11 @@ export const handler = async (event: FunctionUrlEvent): Promise<Reply> => {
   const query = event.queryStringParameters ?? {};
 
   try {
-    const caller = await authenticate(event.headers);
+    const caller = await withLiveIdentity(await authenticate(event.headers));
 
     if (method === 'GET' && path === '/session') return await sessionRoute(caller);
     if (method === 'POST' && path === '/password') return await changePasswordRoute(caller, event);
+    if (path === '/mcp-keys' || path.startsWith('/mcp-keys/')) return await mcpKeysRoute(caller, method, path, event);
     if (method === 'GET' && path === '/meetings') return await listRoute(caller, query);
     if (method === 'POST' && path === '/uploads') return await createUpload(caller, event);
 
@@ -154,7 +159,10 @@ export const handler = async (event: FunctionUrlEvent): Promise<Reply> => {
         if (method === 'DELETE' && !sub) {
           // Removing your own account would lock you out of administration.
           if (username === caller.email) throw new BadRequest('본인 계정은 삭제할 수 없습니다');
-          await deleteUser(username);
+          const deletedSub = await deleteUser(username);
+          // Their keys would fail anyway — the account is gone — but nothing should
+          // be left lying around that a re-created account could ever be matched to.
+          if (deletedSub) await revokeAllKeys(deletedSub);
           return json(200, { message: 'Deleted', username });
         }
         if (method === 'POST' && sub === '/teams') {
@@ -205,6 +213,12 @@ export const handler = async (event: FunctionUrlEvent): Promise<Reply> => {
     return json(404, { message: `No route for ${method} ${path}` });
   } catch (err) {
     if (err instanceof Unauthorized) return json(401, { message: err.message });
+    if (err instanceof AccountUnavailable) return json(401, { message: '계정을 사용할 수 없습니다' });
+    if (err instanceof IdentityLookupFailed) {
+      console.error(`Identity lookup failed: ${err.message}`);
+      return json(503, { message: '계정 정보를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요' });
+    }
+    if (err instanceof KeyError) return json(400, { message: err.message });
     if (err instanceof Forbidden) return json(403, { message: err.message });
     if (err instanceof UserError) return json(400, { message: err.message });
     if (err instanceof BadRequest) return json(400, { message: err.message });
@@ -222,15 +236,29 @@ export const handler = async (event: FunctionUrlEvent): Promise<Reply> => {
  */
 async function requireOwnedMeeting(caller: Caller, meetingId: string): Promise<MeetingItem> {
   const meeting = await getMeeting(meetingId);
-  if (!meeting) throw new NotFound('Meeting not found');
-  // Visible through any of the meeting's teams, not just its primary one.
-  const mine = new Set(await liveTeams(caller));
-  // Must agree with the list query, which also uses live groups: a row the user
-  // can see must not 404 when opened.
-  if (!teamsOfMeeting(meeting).some((t) => mine.has(t))) {
-    throw new NotFound('Meeting not found');
-  }
+  // Visible through any of the meeting's teams, not just its primary one, and
+  // judged on live teams like the list query: a row the user can see must not 404
+  // when opened.
+  if (!meeting || !canRead(meeting, caller.teams)) throw new NotFound('Meeting not found');
   return meeting;
+}
+
+/**
+ * Replaces the token's sign-in snapshot with who the caller is now.
+ *
+ * Done once, before any route, so no route can act on a stale answer: a deleted or
+ * disabled account is refused here, a removed team is gone, and admin rights are
+ * current. See `liveIdentity` for the two ways this went wrong before.
+ */
+async function withLiveIdentity(caller: Caller): Promise<Caller> {
+  const live = await liveIdentity(caller);
+  const shared = live.teams.filter((t) => !t.startsWith(PERSONAL_TEAM_PREFIX));
+  return {
+    ...caller,
+    teams: live.teams,
+    isAdmin: live.isAdmin,
+    primaryTeam: shared[0] ?? personalTeam(caller.sub),
+  };
 }
 
 /**
@@ -249,19 +277,58 @@ async function changePasswordRoute(caller: Caller, event: FunctionUrlEvent): Pro
     currentPassword: body.currentPassword ?? '',
     newPassword: body.newPassword ?? '',
   });
+  // A password change is what someone does when they suspect a leak, so keys
+  // minted with the old password go too.
+  const revoked = await revokeAllKeys(caller.sub);
 
-  return json(200, { message: '비밀번호가 변경되었습니다' });
+  return json(200, {
+    message: revoked
+      ? `비밀번호가 변경되었습니다. 에이전트 연결 키 ${revoked}개도 폐기했습니다`
+      : '비밀번호가 변경되었습니다',
+  });
+}
+
+/**
+ * The caller's own agent connection keys: list, create, revoke.
+ *
+ * Creating one asks for the current password again. A signed-in session lasts
+ * eight hours; a key can last a year, and outlives a password change only if it
+ * was minted with the password — so a stolen session alone must not be enough.
+ */
+async function mcpKeysRoute(
+  caller: Caller,
+  method: string,
+  path: string,
+  event: FunctionUrlEvent,
+): Promise<Reply> {
+  if (method === 'GET' && path === '/mcp-keys') {
+    return json(200, { keys: await listKeys(caller.sub) });
+  }
+  if (method === 'POST' && path === '/mcp-keys') {
+    const body = parseBody<{ name?: string; expiresInDays?: number; password?: string }>(event);
+    if (!caller.email) throw new BadRequest('계정에 이메일이 없습니다');
+    await verifyOwnPassword(caller.email, body.password ?? '');
+    const { key, meta } = await createKey(caller, body.name ?? '', Number(body.expiresInDays ?? 90));
+    console.log(`MCP key created: keyId=${meta.keyId} sub=${caller.sub} expires=${meta.expiresAt}`);
+    return json(201, { key, ...meta });
+  }
+  const one = /^\/mcp-keys\/([0-9A-Z]{26})$/.exec(path);
+  if (method === 'DELETE' && one) {
+    if (!(await revokeKey(caller.sub, one[1]!))) throw new NotFound('Key not found');
+    console.log(`MCP key revoked: keyId=${one[1]} sub=${caller.sub}`);
+    return json(200, { message: 'Revoked' });
+  }
+  throw new NotFound(`No route for ${method} ${path}`);
 }
 
 /** What the SPA needs to render itself: identity, teams, and admin status. */
 async function sessionRoute(caller: Caller): Promise<Reply> {
-  // Read groups live: a team added after sign-in is missing from the token, and
-  // the user would otherwise have to log out to see it.
-  const current = await liveTeams(caller);
+  // Live, not from the token: a team added after sign-in is missing from the
+  // token, and the user would otherwise have to log out to see it.
   return json(200, {
     sub: caller.sub,
     email: caller.email,
-    teams: current.filter((t) => !t.startsWith('personal-')),
+    teams: caller.teams.filter((t) => !t.startsWith(PERSONAL_TEAM_PREFIX)),
     primaryTeam: caller.primaryTeam,
     isPersonal: caller.primaryTeam.startsWith('personal-'),
     isAdmin: caller.isAdmin,
@@ -289,7 +356,7 @@ async function listRoute(
   // Live groups, not the token's snapshot. Otherwise a meeting moved to a team the
   // user joined after signing in would vanish from their own list — the same
   // disappearing-data failure as a mismatched index key.
-  return json(200, { meetings: await listMeetingsForTeams(await liveTeams(caller), from, to) });
+  return json(200, { meetings: await listMeetingsForTeams(caller.teams, from, to) });
 }
 
 /**
@@ -496,7 +563,7 @@ async function patchRoute(
     // Checked against live groups, not the token: the UI offers teams from the
     // live list, so validating against a stale token would reject a team the user
     // was just shown.
-    const allowed = new Set(await liveTeams(caller));
+    const allowed = new Set(caller.teams);
     const forbidden = resolved.filter((t) => !allowed.has(t));
     if (forbidden.length > 0) {
       throw new BadRequest(`본인이 속한 팀으로만 공유할 수 있습니다: ${forbidden.join(', ')}`);

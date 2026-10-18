@@ -42,11 +42,56 @@ oacs = of_type('AWS::CloudFront::OriginAccessControl')
 configs = [v['Properties']['OriginAccessControlConfig'] for v in oacs.values()]
 check('OAC exists for both the S3 and Lambda origins',
       {c['OriginAccessControlOriginType'] for c in configs} == {'s3', 'lambda'})
-check('every OAC signs origin requests',
-      all(c['SigningBehavior'] == 'always' for c in configs))
 
 dist = next(iter(of_type('AWS::CloudFront::Distribution').values()))
 config = dist['Properties']['DistributionConfig']
+
+
+def ref_of(value):
+    """The logical id a Ref/GetAtt points at, or None."""
+    if isinstance(value, dict):
+        if 'Ref' in value:
+            return value['Ref']
+        if 'Fn::GetAtt' in value:
+            return value['Fn::GetAtt'][0]
+    return None
+
+
+# `always-amz-auth` is the only behavior Web Function origins accept, and it is
+# accepted nowhere else — so it must appear exactly on the OACs of origins whose
+# domain is a Web Function endpoint, and `always` everywhere else.
+web_endpoints = of_type('AWS::Lambda::WebFunctionEndpoint')
+web_oacs = {ref_of(o.get('OriginAccessControlId')) for o in config['Origins']
+            if ref_of(o.get('DomainName')) in web_endpoints}
+for key, oac in oacs.items():
+    behavior = oac['Properties']['OriginAccessControlConfig']['SigningBehavior']
+    want = 'always-amz-auth' if key in web_oacs else 'always'
+    check(f'{key}: signs every origin request ({want})', behavior == want, behavior)
+
+for key, endpoint in web_endpoints.items():
+    check(f'{key}: endpoint is IamAuth (direct calls rejected)',
+          endpoint['Properties'].get('AuthType') == 'IamAuth', endpoint['Properties'].get('AuthType'))
+    check(f'{key}: rate limit set', 'RateLimit' in endpoint['Properties'].get('ThrottleConfig', {}))
+
+dist_id = next(iter(of_type('AWS::CloudFront::Distribution')))
+for key, policy in of_type('AWS::Lambda::ResourcePolicy').items():
+    statements = policy['Properties']['PolicyDocument']['Statement']
+    only_cloudfront = all(st.get('Principal') == {'Service': 'cloudfront.amazonaws.com'} for st in statements)
+    scoped = all(dist_id in json.dumps(st.get('Condition', {}).get('StringEquals', {}).get('aws:SourceArn', ''))
+                 for st in statements)
+    check(f'{key}: only CloudFront may invoke', only_cloudfront, statements)
+    check(f'{key}: …and only this distribution', scoped)
+
+for key, revision in of_type('AWS::Lambda::WebFunctionRevision').items():
+    bucket = ref_of(revision['Properties']['BuildConfig']['CodeConfig']['S3Object']['Bucket'])
+    policies = [p for p in of_type('AWS::S3::BucketPolicy').values() if ref_of(p['Properties']['Bucket']) == bucket]
+    grants = [st for p in policies for st in p['Properties']['PolicyDocument']['Statement']
+              if st.get('Principal') == {'Service': 'lambda.amazonaws.com'}]
+    check(f'{key}: code bucket grants Lambda only for this function\'s revisions',
+          grants and all('revision/*' in json.dumps(st.get('Condition', {})) for st in grants), grants)
+
+for key, group in of_type('AWS::Logs::LogGroup').items():
+    check(f'{key}: logs expire', 'RetentionInDays' in group['Properties'])
 # Distribution-wide error responses would rewrite genuine API 401/403s into a
 # 200 HTML page, breaking the client with no useful signal.
 check('no CustomErrorResponses', 'CustomErrorResponses' not in config,
@@ -64,6 +109,21 @@ if api:
     check('/api/* disables caching', behavior.get('CachePolicyId') == CACHE_DISABLED)
     check('/api/* allows mutating methods',
           set(behavior.get('AllowedMethods', [])) >= {'POST', 'PUT', 'DELETE'})
+
+mcp = [b for b in config.get('CacheBehaviors', []) if b['PathPattern'] == '/mcp']
+check('/mcp behavior is present', len(mcp) == 1)
+if mcp:
+    behavior = mcp[0]
+    check('/mcp keeps the endpoint\'s own Host',
+          behavior.get('OriginRequestPolicyId') == ORP_ALL_VIEWER_EXCEPT_HOST, behavior.get('OriginRequestPolicyId'))
+    check('/mcp is HTTPS only', behavior.get('ViewerProtocolPolicy') == 'https-only')
+    check('/mcp has no edge functions',
+          not behavior.get('LambdaFunctionAssociations') and not behavior.get('FunctionAssociations'))
+    cache = resources.get(ref_of(behavior.get('CachePolicyId')), {}).get('Properties', {}).get('CachePolicyConfig', {})
+    headers = (cache.get('ParametersInCacheKeyAndForwardedToOrigin', {})
+               .get('HeadersConfig', {}).get('Headers', []))
+    check('/mcp forwards Authorization', 'Authorization' in headers, headers)
+    check('/mcp caches at most 1 s', cache.get('MaxTTL', 999) <= 1 and cache.get('DefaultTTL', 999) == 0)
 
 for origin in config['Origins']:
     check(f"origin {origin['Id'][:30]}: OAC attached", 'OriginAccessControlId' in origin)
