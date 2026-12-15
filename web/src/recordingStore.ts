@@ -245,6 +245,70 @@ export async function deleteSession(
 }
 
 /**
+ * Marks a recording as live for as long as its tab is making it.
+ *
+ * Every tab of the app shares one IndexedDB, and a recording running in one tab
+ * looked to the others like an interrupted leftover, complete with a delete
+ * button. Deleting it there removed what had been stored so far while the
+ * recorder carried on, so the recording came back on the next load, every time.
+ * One tab recorded for eight days that way.
+ *
+ * A Web Lock rather than a heartbeat in the session row: the browser releases it
+ * the moment the tab closes, reloads or crashes, and it does not depend on timers
+ * that background tabs throttle.
+ */
+const RECORDING_LOCK_PREFIX = 'meeting-stt:recording:';
+
+export interface RecordingLock {
+  /** Settles once other tabs can see the recording as live (or never will). */
+  acquired: Promise<void>;
+  release: () => void;
+}
+
+export function holdRecordingLock(sessionId: string): RecordingLock {
+  if (typeof navigator === 'undefined' || !navigator.locks?.request) {
+    return { acquired: Promise.resolve(), release: () => undefined };
+  }
+  let release: () => void = () => undefined;
+  const untilReleased = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const acquired = new Promise<void>((resolve) => {
+    navigator.locks
+      // Granted at once, since the name is unique to this recording, and held
+      // until the callback's promise settles.
+      .request(RECORDING_LOCK_PREFIX + sessionId, () => {
+        resolve();
+        return untilReleased;
+      })
+      // Recording matters more than the marker; carry on without it.
+      .catch(() => resolve());
+  });
+  return { acquired, release };
+}
+
+/**
+ * Ids of the recordings some tab of this browser is making right now.
+ *
+ * Empty where the Web Locks API is missing, which leaves every stored recording
+ * treated as finished — the behaviour before this existed.
+ */
+export async function liveRecordingIds(): Promise<Set<string>> {
+  if (typeof navigator === 'undefined' || !navigator.locks?.query) return new Set();
+  try {
+    const { held = [] } = await navigator.locks.query();
+    return new Set(
+      held
+        .map((lock) => lock.name ?? '')
+        .filter((name) => name.startsWith(RECORDING_LOCK_PREFIX))
+        .map((name) => name.slice(RECORDING_LOCK_PREFIX.length)),
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+/**
  * Asks the browser not to evict this origin's storage under pressure.
  *
  * Best-effort: some browsers grant it silently, others prompt, others refuse.

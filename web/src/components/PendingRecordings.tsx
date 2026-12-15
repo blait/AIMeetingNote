@@ -12,6 +12,7 @@ import {
   assembleBlob,
   deleteSession,
   listSessions,
+  liveRecordingIds,
   sessionSize,
   updateSession,
 } from '../recordingStore';
@@ -22,7 +23,16 @@ import { formatElapsed, kstDateTime, toLocalInputValue } from '../time';
 
 interface Row extends RecordingSession {
   bytes: number;
+  /**
+   * Another tab of this browser is recording it right now. Nothing here may touch
+   * it: uploading sends half a meeting, and deleting only removes what has been
+   * stored so far — the recorder keeps writing and the row returns on the next load.
+   */
+  liveElsewhere: boolean;
 }
+
+/** How often to look again while another tab is recording, to catch it finishing. */
+const LIVE_RECHECK_MS = 15_000;
 
 interface Props {
   /** Bumped by the parent after a recording finishes, to re-read the store. */
@@ -75,8 +85,15 @@ export function PendingRecordings({ reloadKey, activeSessionId, onUploaded }: Pr
       }
 
       const sessions = await listSessions();
+      // After the sessions are read: a recording that starts in between is then
+      // missing from the list rather than listed without its live marker.
+      const live = await liveRecordingIds();
       const withSize = await Promise.all(
-        sessions.map(async (s) => ({ ...s, bytes: await sessionSize(s.id) })),
+        sessions.map(async (s) => ({
+          ...s,
+          bytes: await sessionSize(s.id),
+          liveElsewhere: live.has(s.id),
+        })),
       );
       // The in-progress recording is never listed or pruned here. It has no
       // chunks yet — MediaRecorder only hands over data every few seconds — so
@@ -84,13 +101,17 @@ export function PendingRecordings({ reloadKey, activeSessionId, onUploaded }: Pr
       const candidates = withSize.filter((r) => r.id !== activeSessionId);
 
       // Below this there is no recoverable audio: a stray tap on record, not a
-      // meeting. Orphaned recordings are kept regardless of state.
+      // meeting. Orphaned recordings are kept regardless of state. A recording
+      // live in another tab is as empty as this tab's own in its first seconds,
+      // and is left alone for the same reason.
       const MIN_USEFUL_BYTES = 2048;
       for (const row of candidates) {
-        if (row.bytes < MIN_USEFUL_BYTES) void deleteSession(row.id).catch(() => undefined);
+        if (row.bytes < MIN_USEFUL_BYTES && !row.liveElsewhere) {
+          void deleteSession(row.id).catch(() => undefined);
+        }
       }
 
-      setRows(candidates.filter((r) => r.bytes >= MIN_USEFUL_BYTES));
+      setRows(candidates.filter((r) => r.liveElsewhere || r.bytes >= MIN_USEFUL_BYTES));
       setError(undefined);
     } catch (err) {
       // This is browser-local storage, not the user's meetings. Say so, rather
@@ -104,6 +125,15 @@ export function PendingRecordings({ reloadKey, activeSessionId, onUploaded }: Pr
   useEffect(() => {
     void load();
   }, [load, reloadKey]);
+
+  // A recording in another tab ends without telling this one. Look again while
+  // one is listed, so its row turns into an ordinary one, or goes once uploaded.
+  const watchingLive = rows.some((r) => r.liveElsewhere);
+  useEffect(() => {
+    if (!watchingLive) return;
+    const timer = setInterval(() => void load(), LIVE_RECHECK_MS);
+    return () => clearInterval(timer);
+  }, [watchingLive, load]);
 
   async function upload(row: Row) {
     setConfirmingId(undefined);
@@ -202,16 +232,20 @@ export function PendingRecordings({ reloadKey, activeSessionId, onUploaded }: Pr
             <strong>{kstDateTime(row.startedAtUtc)}</strong>
             <span className="muted small">
               {formatElapsed(row.durationSec)} · {formatBytes(row.bytes)}
-              {row.state === 'recording' && ' · 녹음 중 중단됨'}
+              {row.state === 'recording' && !row.liveElsewhere && ' · 녹음 중 중단됨'}
             </span>
-            {row.lastError && (
+            {row.lastError && !row.liveElsewhere && (
               <span className="pr-error">
                 {row.lastError.startsWith('세션 정보가') ? row.lastError : `업로드 실패: ${row.lastError}`}
               </span>
             )}
           </div>
 
-          {busy?.id === row.id ? (
+          {row.liveElsewhere ? (
+            <span className="pr-live small">
+              이 브라우저의 다른 탭에서 녹음 중입니다. 그 탭에서 정지하면 업로드됩니다.
+            </span>
+          ) : busy?.id === row.id ? (
             <div className="progress small-bar">
               <div className="bar" style={{ width: `${Math.round((progress ?? 0) * 100)}%` }} />
               <span>

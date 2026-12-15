@@ -13,6 +13,7 @@
 import {
   appendChunk,
   createSession,
+  holdRecordingLock,
   requestPersistentStorage,
   updateSession,
 } from './recordingStore';
@@ -69,6 +70,8 @@ export class MeetingRecorder {
   private sessionId = '';
   /** Tracks in-flight IndexedDB writes so stop() can wait for them. */
   private pendingWrites: Array<Promise<unknown>> = [];
+  /** Tells other tabs this recording is live; see `holdRecordingLock`. */
+  private releaseLock?: () => void;
 
   get state(): 'inactive' | 'recording' | 'paused' {
     return this.recorder?.state ?? 'inactive';
@@ -119,18 +122,31 @@ export class MeetingRecorder {
     this.accumulatedMs = 0;
     this.pendingWrites = [];
     this.sessionId = `rec-${this.startedAtMs}-${Math.random().toString(36).slice(2, 8)}`;
+    // Held before the session row exists, so no other tab sees the row unowned.
+    // Granted at once in practice; the cap is so that a browser slow to grant it
+    // costs a second at worst, never the recording.
+    const lock = holdRecordingLock(this.sessionId);
+    this.releaseLock = lock.release;
+    await Promise.race([lock.acquired, new Promise((resolve) => setTimeout(resolve, 1000))]);
 
     // Ask before recording starts, so the grant covers the whole session.
     void requestPersistentStorage();
 
-    await createSession({
-      id: this.sessionId,
-      startedAtUtc: new Date(this.startedAtMs).toISOString(),
-      mimeType: this.mimeType,
-      durationSec: 0,
-      state: 'recording',
-      updatedAtMs: Date.now(),
-    });
+    try {
+      await createSession({
+        id: this.sessionId,
+        startedAtUtc: new Date(this.startedAtMs).toISOString(),
+        mimeType: this.mimeType,
+        durationSec: 0,
+        state: 'recording',
+        updatedAtMs: Date.now(),
+      });
+    } catch (err) {
+      // Nothing is being recorded, so neither the microphone nor the live marker
+      // may outlast this call.
+      this.release();
+      throw err;
+    }
 
     this.recorder.ondataavailable = (e) => {
       if (e.data.size === 0) return;
@@ -217,5 +233,7 @@ export class MeetingRecorder {
     this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = undefined;
     this.recorder = undefined;
+    this.releaseLock?.();
+    this.releaseLock = undefined;
   }
 }

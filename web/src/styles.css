@@ -267,6 +267,8 @@ h3 { font-size: 13px; margin: 0; text-transform: uppercase; letter-spacing: 0.05
 /* Delete asks again in place; the confirming button is marked before it is hovered. */
 .pr-confirm { align-items: center; flex-wrap: wrap; justify-content: flex-end; }
 .pr-confirm button.danger { border-color: var(--failed); color: var(--failed); }
+/* Live in another tab: stated, with nothing to press. */
+.pr-live { color: var(--working); }
 
 /* ------------------------------------------------------------ calendar drawer */
 .calendar-drawer {
