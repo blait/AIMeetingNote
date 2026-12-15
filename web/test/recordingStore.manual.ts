@@ -109,6 +109,37 @@ async function main() {
   await updateSession('nope', { durationSec: 5 });
   check('updating a missing session is a no-op', (await getSession('nope')) === undefined);
 
+  // A delete that fails part-way must leave the recording whole. It used to
+  // commit the half it had done: the session row was gone, the chunks were not,
+  // and recovery listed the recording again — so it could never be deleted.
+  const doomed = 'rec-test-4';
+  await createSession({
+    id: doomed,
+    startedAtUtc: '2026-09-08T05:00:00.000Z',
+    mimeType: 'audio/webm',
+    durationSec: 10,
+    state: 'complete',
+    updatedAtMs: Date.now(),
+  });
+  await appendChunk(doomed, new Blob([new Uint8Array([1, 1])]));
+  await appendChunk(doomed, new Blob([new Uint8Array([2, 2])]));
+  const failure = await deleteSession(doomed, () => {
+    throw new Error('boom');
+  }).then(
+    () => undefined,
+    (err: Error) => err,
+  );
+  check('a failed delete rejects with its cause', failure?.message === 'boom', failure?.message);
+  check('a failed delete keeps the session row', !!(await getSession(doomed)));
+  check('a failed delete keeps every chunk', (await sessionSize(doomed)) === 4, await sessionSize(doomed));
+
+  // Progress runs from the first chunk to the last, once per step.
+  const steps: number[] = [];
+  await deleteSession(doomed, (fraction) => steps.push(fraction));
+  check('delete reports progress up to completion', steps.join(',') === '0.5,1', steps);
+  check('the retried delete goes through', (await getSession(doomed)) === undefined);
+  check('and takes its chunks with it', (await sessionSize(doomed)) === 0);
+
   console.log(failed === 0 ? '\nAll recording-store checks passed.' : `\n${failed} check(s) failed.`);
   process.exitCode = failed === 0 ? 0 : 1;
 }

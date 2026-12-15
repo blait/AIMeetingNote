@@ -50,8 +50,11 @@ function filenameFor(session: RecordingSession): string {
 
 export function PendingRecordings({ reloadKey, activeSessionId, onUploaded }: Props) {
   const [rows, setRows] = useState<Row[]>([]);
-  const [busyId, setBusyId] = useState<string>();
+  /** The row being worked on and what is being done to it; one at a time. */
+  const [busy, setBusy] = useState<{ id: string; action: 'upload' | 'delete' }>();
   const [progress, setProgress] = useState<number>();
+  /** The row whose delete is waiting for a second, explicit click. */
+  const [confirmingId, setConfirmingId] = useState<string>();
   const [error, setError] = useState<string>();
 
   const load = useCallback(async () => {
@@ -103,7 +106,8 @@ export function PendingRecordings({ reloadKey, activeSessionId, onUploaded }: Pr
   }, [load, reloadKey]);
 
   async function upload(row: Row) {
-    setBusyId(row.id);
+    setConfirmingId(undefined);
+    setBusy({ id: row.id, action: 'upload' });
     setError(undefined);
     setProgress(0);
     try {
@@ -131,7 +135,7 @@ export function PendingRecordings({ reloadKey, activeSessionId, onUploaded }: Pr
       await updateSession(row.id, { lastError: message }).catch(() => undefined);
       await load();
     } finally {
-      setBusyId(undefined);
+      setBusy(undefined);
       setProgress(undefined);
     }
   }
@@ -152,11 +156,31 @@ export function PendingRecordings({ reloadKey, activeSessionId, onUploaded }: Pr
     }
   }
 
+  /**
+   * Deletes a local recording, after the row's own confirm step.
+   *
+   * The confirmation is part of the row rather than `window.confirm`: a browser
+   * that suppresses dialogs answers "no" without showing anything, and the button
+   * then did nothing at all. A failure used to be just as silent — the rejection
+   * went unhandled and the row simply stayed — so it is reported here.
+   */
   async function discard(row: Row) {
-    if (!window.confirm(`이 녹음(${formatBytes(row.bytes)})을 완전히 삭제할까요? 복구할 수 없습니다.`))
-      return;
-    await deleteSession(row.id);
-    await load();
+    setConfirmingId(undefined);
+    setBusy({ id: row.id, action: 'delete' });
+    setError(undefined);
+    setProgress(0);
+    try {
+      await deleteSession(row.id, setProgress);
+      await load();
+    } catch (err) {
+      console.warn('Could not delete a local recording', err);
+      await load();
+      // After the reload, which clears the banner when it succeeds.
+      setError(`녹음을 삭제하지 못했습니다: ${(err as Error).message}`);
+    } finally {
+      setBusy(undefined);
+      setProgress(undefined);
+    }
   }
 
   if (rows.length === 0) return null;
@@ -187,23 +211,40 @@ export function PendingRecordings({ reloadKey, activeSessionId, onUploaded }: Pr
             )}
           </div>
 
-          {busyId === row.id ? (
+          {busy?.id === row.id ? (
             <div className="progress small-bar">
               <div className="bar" style={{ width: `${Math.round((progress ?? 0) * 100)}%` }} />
-              <span>{Math.round((progress ?? 0) * 100)}%</span>
+              <span>
+                {busy.action === 'delete' && '삭제 중 '}
+                {Math.round((progress ?? 0) * 100)}%
+              </span>
+            </div>
+          ) : confirmingId === row.id ? (
+            <div className="pr-actions pr-confirm">
+              <span className="small">
+                이 녹음({formatBytes(row.bytes)})을 완전히 삭제할까요? 복구할 수 없습니다.
+              </span>
+              <button className="ghost small danger" disabled={!!busy} onClick={() => void discard(row)}>
+                삭제
+              </button>
+              {/* Last, where the first click landed, and focused: a double click or a
+                  stray Enter cancels rather than confirms. */}
+              <button className="ghost small" autoFocus onClick={() => setConfirmingId(undefined)}>
+                취소
+              </button>
             </div>
           ) : (
             <div className="pr-actions">
-              <button className="primary small" disabled={!!busyId} onClick={() => void upload(row)}>
+              <button className="primary small" disabled={!!busy} onClick={() => void upload(row)}>
                 업로드
               </button>
-              <button className="ghost small" disabled={!!busyId} onClick={() => void download(row)}>
+              <button className="ghost small" disabled={!!busy} onClick={() => void download(row)}>
                 파일로 저장
               </button>
               <button
                 className="ghost small danger"
-                disabled={!!busyId}
-                onClick={() => void discard(row)}
+                disabled={!!busy}
+                onClick={() => setConfirmingId(row.id)}
               >
                 삭제
               </button>

@@ -108,19 +108,44 @@ function tx<T>(
   mode: IDBTransactionMode,
   run: (tx: IDBTransaction) => Promise<T> | T,
 ): Promise<T> {
-  return openDb().then(
-    (db) =>
-      new Promise<T>((resolve, reject) => {
-        const transaction = db.transaction(storeNames, mode);
-        let result: T;
-        transaction.oncomplete = () => resolve(result);
-        transaction.onerror = () => reject(transaction.error ?? new Error('IndexedDB write failed'));
-        transaction.onabort = () => reject(transaction.error ?? new Error('IndexedDB aborted'));
-        void Promise.resolve(run(transaction)).then((value) => {
-          result = value;
-        });
-      }),
-  );
+  return openDb().then((db) => {
+    const transaction = db.transaction(storeNames, mode);
+    const finished = new Promise<void>((resolve, reject) => {
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error ?? new Error('IndexedDB write failed'));
+      transaction.onabort = () => reject(transaction.error ?? new Error('IndexedDB aborted'));
+    });
+    // Observed below once `run` settles; this only keeps a failure that arrives
+    // first from being reported as unhandled in the meantime.
+    finished.catch(() => undefined);
+
+    let work: Promise<T>;
+    try {
+      work = Promise.resolve(run(transaction));
+    } catch (err) {
+      work = Promise.reject(err);
+    }
+
+    return work.then(
+      (value) => finished.then(() => value),
+      (err) => {
+        // `run` failed part-way. Its rejection used to be dropped, and the
+        // transaction committed whatever had already been done: a delete that
+        // removed the session row and then failed left the chunks behind, and
+        // recovery brought the recording straight back. Roll back, and report
+        // the real cause rather than the abort it triggers.
+        try {
+          transaction.abort();
+        } catch {
+          // Already committed or aborted; nothing left to roll back.
+        }
+        const rethrow = () => {
+          throw err;
+        };
+        return finished.then(rethrow, rethrow);
+      },
+    );
+  });
 }
 
 const asPromise = <T>(request: IDBRequest<T>): Promise<T> =>
@@ -192,14 +217,29 @@ export async function sessionSize(sessionId: string): Promise<number> {
   return (records as Array<{ blob: Blob }>).reduce((sum, r) => sum + r.blob.size, 0);
 }
 
-/** Removes a session and its chunks. Only call once the upload is confirmed. */
-export async function deleteSession(sessionId: string): Promise<void> {
+/**
+ * Removes a session and its chunks. Only call once the upload is confirmed.
+ *
+ * All or nothing: one transaction, so a failure leaves the recording intact
+ * rather than half-deleted. `onProgress` receives the fraction of chunks removed
+ * so far, at most once per percent — a long recording is thousands of chunks.
+ */
+export async function deleteSession(
+  sessionId: string,
+  onProgress?: (fraction: number) => void,
+): Promise<void> {
   await tx([SESSION_STORE, CHUNK_STORE], 'readwrite', async (t) => {
     await asPromise(t.objectStore(SESSION_STORE).delete(sessionId));
-    const index = t.objectStore(CHUNK_STORE).index('sessionId');
-    const keys = await asPromise(index.getAllKeys(sessionId));
-    for (const key of keys) {
-      await asPromise(t.objectStore(CHUNK_STORE).delete(key));
+    const chunks = t.objectStore(CHUNK_STORE);
+    const keys = await asPromise(chunks.index('sessionId').getAllKeys(sessionId));
+    let reported = -1;
+    for (const [i, key] of keys.entries()) {
+      await asPromise(chunks.delete(key));
+      const percent = Math.floor(((i + 1) / keys.length) * 100);
+      if (percent !== reported) {
+        reported = percent;
+        onProgress?.((i + 1) / keys.length);
+      }
     }
   });
 }

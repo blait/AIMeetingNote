@@ -264,6 +264,9 @@ h3 { font-size: 13px; margin: 0; text-transform: uppercase; letter-spacing: 0.05
 .pr-info { display: flex; flex-direction: column; gap: 1px; }
 .pr-error { color: var(--failed); font-size: 12px; }
 .pr-actions { display: flex; gap: 6px; }
+/* Delete asks again in place; the confirming button is marked before it is hovered. */
+.pr-confirm { align-items: center; flex-wrap: wrap; justify-content: flex-end; }
+.pr-confirm button.danger { border-color: var(--failed); color: var(--failed); }
 
 /* ------------------------------------------------------------ calendar drawer */
 .calendar-drawer {
