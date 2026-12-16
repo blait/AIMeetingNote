@@ -6,10 +6,11 @@
  * listed here with three ways out: retry the upload, save the audio to disk, or
  * discard it deliberately.
  */
-import { useCallback, useEffect, useState } from 'react';
-import { api, uploadToPresignedUrl } from '../api';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { api, isAlreadyUploaded, uploadToPresignedUrl } from '../api';
 import {
   assembleBlob,
+  claimIfFree,
   deleteSession,
   listSessions,
   liveRecordingIds,
@@ -24,9 +25,10 @@ import { formatElapsed, kstDateTime, toLocalInputValue } from '../time';
 interface Row extends RecordingSession {
   bytes: number;
   /**
-   * Another tab of this browser is recording it right now. Nothing here may touch
-   * it: uploading sends half a meeting, and deleting only removes what has been
-   * stored so far — the recorder keeps writing and the row returns on the next load.
+   * Another tab of this browser is recording or uploading it right now. Nothing
+   * here may touch it: uploading it makes a second meeting (or half of one), and
+   * deleting only removes what has been stored so far — the recorder keeps writing
+   * and the row returns on the next load.
    */
   liveElsewhere: boolean;
 }
@@ -66,6 +68,8 @@ export function PendingRecordings({ reloadKey, activeSessionId, onUploaded }: Pr
   /** The row whose delete is waiting for a second, explicit click. */
   const [confirmingId, setConfirmingId] = useState<string>();
   const [error, setError] = useState<string>();
+  /** Recordings this list has claimed itself, which are busy here, not elsewhere. */
+  const ownClaims = useRef(new Set<string>());
 
   const load = useCallback(async () => {
     try {
@@ -92,7 +96,7 @@ export function PendingRecordings({ reloadKey, activeSessionId, onUploaded }: Pr
         sessions.map(async (s) => ({
           ...s,
           bytes: await sessionSize(s.id),
-          liveElsewhere: live.has(s.id),
+          liveElsewhere: live.has(s.id) && !ownClaims.current.has(s.id),
         })),
       );
       // The in-progress recording is never listed or pruned here. It has no
@@ -135,39 +139,65 @@ export function PendingRecordings({ reloadKey, activeSessionId, onUploaded }: Pr
     return () => clearInterval(timer);
   }, [watchingLive, load]);
 
+  /**
+   * Claims a row for an upload or a delete. When another tab turns out to hold it,
+   * the list is re-read instead, and the row then says which tab has it.
+   */
+  async function claim(row: Row): Promise<(() => Promise<void>) | undefined> {
+    const release = await claimIfFree(row.id);
+    if (!release) {
+      await load();
+      return undefined;
+    }
+    ownClaims.current.add(row.id);
+    return async () => {
+      await release();
+      ownClaims.current.delete(row.id);
+    };
+  }
+
   async function upload(row: Row) {
     setConfirmingId(undefined);
-    setBusy({ id: row.id, action: 'upload' });
     setError(undefined);
+    const release = await claim(row);
+    if (!release) return;
+    setBusy({ id: row.id, action: 'upload' });
     setProgress(0);
+    let failure: string | undefined;
     try {
       const blob = await assembleBlob(row);
       const file = new File([blob], filenameFor(row), { type: row.mimeType });
 
-      const { url, contentType } = await api.createUpload({
-        filename: file.name,
-        contentType: row.mimeType,
-        startUtc: row.startedAtUtc,
-        durationSec: row.durationSec,
-        // The recorder observed the start directly, so it outranks any inference.
-        timeSource: 'recorder',
-      });
-      await uploadToPresignedUrl(url, file, contentType, setProgress);
+      try {
+        const { url, contentType } = await api.createUpload({
+          filename: file.name,
+          contentType: row.mimeType,
+          startUtc: row.startedAtUtc,
+          durationSec: row.durationSec,
+          // The recorder observed the start directly, so it outranks any inference.
+          timeSource: 'recorder',
+        });
+        await uploadToPresignedUrl(url, file, contentType, setProgress);
+      } catch (err) {
+        // Already a meeting: the local copy is all that is left to clear.
+        if (!isAlreadyUploaded(err)) throw err;
+      }
 
       // Only now is it safe to drop the local copy.
       await deleteSession(row.id);
-      await load();
-      onUploaded();
     } catch (err) {
-      const message = (err as Error).message;
-      setError(message);
+      failure = (err as Error).message;
       // Record why it failed so the row explains itself after a reload.
-      await updateSession(row.id, { lastError: message }).catch(() => undefined);
-      await load();
+      await updateSession(row.id, { lastError: failure }).catch(() => undefined);
     } finally {
+      await release();
+      await load();
       setBusy(undefined);
       setProgress(undefined);
     }
+    // After the reload, which clears the banner.
+    if (failure) setError(failure);
+    else onUploaded();
   }
 
   /** Escape hatch: get the audio off the device even if the API is unreachable. */
@@ -196,21 +226,25 @@ export function PendingRecordings({ reloadKey, activeSessionId, onUploaded }: Pr
    */
   async function discard(row: Row) {
     setConfirmingId(undefined);
-    setBusy({ id: row.id, action: 'delete' });
     setError(undefined);
+    const release = await claim(row);
+    if (!release) return;
+    setBusy({ id: row.id, action: 'delete' });
     setProgress(0);
+    let failure: string | undefined;
     try {
       await deleteSession(row.id, setProgress);
-      await load();
     } catch (err) {
       console.warn('Could not delete a local recording', err);
-      await load();
-      // After the reload, which clears the banner when it succeeds.
-      setError(`녹음을 삭제하지 못했습니다: ${(err as Error).message}`);
+      failure = `녹음을 삭제하지 못했습니다: ${(err as Error).message}`;
     } finally {
+      await release();
+      await load();
       setBusy(undefined);
       setProgress(undefined);
     }
+    // After the reload, which clears the banner when it succeeds.
+    if (failure) setError(failure);
   }
 
   if (rows.length === 0) return null;
@@ -243,7 +277,9 @@ export function PendingRecordings({ reloadKey, activeSessionId, onUploaded }: Pr
 
           {row.liveElsewhere ? (
             <span className="pr-live small">
-              이 브라우저의 다른 탭에서 녹음 중입니다. 그 탭에서 정지하면 업로드됩니다.
+              {row.state === 'complete'
+                ? '이 브라우저의 다른 탭에서 업로드 중입니다.'
+                : '이 브라우저의 다른 탭에서 녹음 중입니다. 그 탭에서 정지하면 업로드됩니다.'}
             </span>
           ) : busy?.id === row.id ? (
             <div className="progress small-bar">

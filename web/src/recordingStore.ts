@@ -245,13 +245,18 @@ export async function deleteSession(
 }
 
 /**
- * Marks a recording as live for as long as its tab is making it.
+ * Marks a recording as taken for as long as one tab is making or uploading it.
  *
- * Every tab of the app shares one IndexedDB, and a recording running in one tab
- * looked to the others like an interrupted leftover, complete with a delete
- * button. Deleting it there removed what had been stored so far while the
- * recorder carried on, so the recording came back on the next load, every time.
- * One tab recorded for eight days that way.
+ * Every tab of the app shares one IndexedDB, so without this a recording in one
+ * tab looked to the others like an abandoned leftover with upload and delete
+ * buttons. Deleting it there removed what had been stored so far while the
+ * recorder carried on, and the row came back on every load; one tab recorded for
+ * eight days that way. Uploading it there, while the recording tab was uploading
+ * it too, made a second meeting from the same audio.
+ *
+ * The recording tab claims it when recording starts and lets go only once its
+ * upload has settled. The pending list claims it, if free, for the length of an
+ * upload or a delete, so two tabs never act on one recording at once.
  *
  * A Web Lock rather than a heartbeat in the session row: the browser releases it
  * the moment the tab closes, reloads or crashes, and it does not depend on timers
@@ -260,21 +265,24 @@ export async function deleteSession(
 const RECORDING_LOCK_PREFIX = 'meeting-stt:recording:';
 
 export interface RecordingLock {
-  /** Settles once other tabs can see the recording as live (or never will). */
+  /** Settles once other tabs can see the recording as taken (or never will). */
   acquired: Promise<void>;
-  release: () => void;
+  /** Lets go; settles once other tabs can see that it is free. */
+  release: () => Promise<void>;
 }
 
+const noLock = (): RecordingLock => ({ acquired: Promise.resolve(), release: async () => undefined });
+
+/** Takes the claim for a recording that has just been created, so no one else can hold it. */
 export function holdRecordingLock(sessionId: string): RecordingLock {
-  if (typeof navigator === 'undefined' || !navigator.locks?.request) {
-    return { acquired: Promise.resolve(), release: () => undefined };
-  }
-  let release: () => void = () => undefined;
+  if (typeof navigator === 'undefined' || !navigator.locks?.request) return noLock();
+  let letGo: () => void = () => undefined;
   const untilReleased = new Promise<void>((resolve) => {
-    release = resolve;
+    letGo = resolve;
   });
+  let released: Promise<unknown> = Promise.resolve();
   const acquired = new Promise<void>((resolve) => {
-    navigator.locks
+    released = navigator.locks
       // Granted at once, since the name is unique to this recording, and held
       // until the callback's promise settles.
       .request(RECORDING_LOCK_PREFIX + sessionId, () => {
@@ -284,11 +292,48 @@ export function holdRecordingLock(sessionId: string): RecordingLock {
       // Recording matters more than the marker; carry on without it.
       .catch(() => resolve());
   });
-  return { acquired, release };
+  return {
+    acquired,
+    release: async () => {
+      letGo();
+      await released;
+    },
+  };
 }
 
 /**
- * Ids of the recordings some tab of this browser is making right now.
+ * Claims a stored recording if no tab holds it. Resolves to the function that lets
+ * go, or to undefined when another tab is recording or uploading it.
+ *
+ * Without the Web Locks API every recording is free — the behaviour before this.
+ */
+export function claimIfFree(sessionId: string): Promise<(() => Promise<void>) | undefined> {
+  if (typeof navigator === 'undefined' || !navigator.locks?.request) {
+    return Promise.resolve(async () => undefined);
+  }
+  return new Promise((settle) => {
+    let letGo: () => void = () => undefined;
+    const untilReleased = new Promise<void>((resolve) => {
+      letGo = resolve;
+    });
+    const released = navigator.locks
+      .request(RECORDING_LOCK_PREFIX + sessionId, { ifAvailable: true }, (lock) => {
+        if (!lock) {
+          settle(undefined);
+          return undefined;
+        }
+        settle(async () => {
+          letGo();
+          await released;
+        });
+        return untilReleased;
+      })
+      .catch(() => settle(async () => undefined));
+  });
+}
+
+/**
+ * Ids of the recordings some tab of this browser is making or uploading right now.
  *
  * Empty where the Web Locks API is missing, which leaves every stored recording
  * treated as finished — the behaviour before this existed.

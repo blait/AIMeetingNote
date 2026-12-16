@@ -122,9 +122,19 @@ export class ApiError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    /** Machine-readable reason, when the server gives one. */
+    readonly code?: string,
   ) {
     super(message);
   }
+}
+
+/**
+ * The server already has this recording as a meeting, so the local copy is
+ * redundant. Uploads treat it as success rather than as a failure to retry.
+ */
+export function isAlreadyUploaded(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 409 && err.code === 'already_uploaded';
 }
 
 async function request(
@@ -155,12 +165,15 @@ async function request(
   if (!res.ok) {
     const detail = await res.text().catch(() => '');
     let message = detail;
+    let code: string | undefined;
     try {
-      message = (JSON.parse(detail) as { message?: string }).message ?? detail;
+      const parsed = JSON.parse(detail) as { message?: string; code?: string };
+      message = parsed.message ?? detail;
+      code = parsed.code;
     } catch {
       /* not JSON; use the raw text */
     }
-    throw new ApiError(res.status, message || `Request failed (${res.status})`);
+    throw new ApiError(res.status, message || `Request failed (${res.status})`, code);
   }
   return res;
 }

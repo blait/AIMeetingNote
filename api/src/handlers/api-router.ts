@@ -17,12 +17,14 @@ import { authenticate, Forbidden, PERSONAL_TEAM_PREFIX, personalTeam, requireAdm
 import type { Caller } from '../lib/auth';
 import { createKey, KeyError, listKeys, revokeAllKeys, revokeKey } from '../lib/mcpKeys';
 import {
+  claimRecording,
   deleteMeeting,
   deleteShares,
   getMeeting,
   keys,
   listMeetingsForTeams,
   putMeeting,
+  reclaimRecording,
   registerTeam,
   reindexShares,
   setMeetingTeams,
@@ -89,6 +91,18 @@ const text = (statusCode: number, body: string, contentType: string): Reply => (
 
 class BadRequest extends Error {}
 class NotFound extends Error {}
+/** The recording is already a meeting; the client may drop its local copy. */
+class AlreadyUploaded extends Error {
+  constructor(readonly meetingId: string) {
+    super('이미 업로드된 녹음입니다. 이 브라우저에 남은 사본은 삭제해도 됩니다.');
+  }
+}
+
+/**
+ * A claim younger than this whose meeting is missing belongs to a request still
+ * writing it; older, the meeting was deleted on purpose.
+ */
+const CLAIM_IN_FLIGHT_MS = 60_000;
 
 /** Makes an upload key safe: the sample file is literally `New Recording 4.m4a`. */
 export function slugifyFilename(name: string): string {
@@ -223,6 +237,9 @@ export const handler = async (event: FunctionUrlEvent): Promise<Reply> => {
     if (err instanceof UserError) return json(400, { message: err.message });
     if (err instanceof BadRequest) return json(400, { message: err.message });
     if (err instanceof NotFound) return json(404, { message: err.message });
+    if (err instanceof AlreadyUploaded) {
+      return json(409, { message: err.message, code: 'already_uploaded', meetingId: err.meetingId });
+    }
     console.error('Unhandled error', err);
     return json(500, { message: 'Internal error' });
   }
@@ -402,6 +419,34 @@ async function createUpload(caller: Caller, event: FunctionUrlEvent): Promise<Re
   const durationSec =
     typeof body.durationSec === 'number' && body.durationSec > 0 ? body.durationSec : undefined;
 
+  // One meeting per browser recording; see `claimRecording`. Files picked from disk
+  // carry no recorder clock, so the same file may still be uploaded twice on purpose.
+  if (timeSource === 'recorder' && durationSec !== undefined) {
+    const claim = { meetingId, audioKey: key, createdAt: nowIso };
+    const earlier = await claimRecording(caller.sub, startUtc, durationSec, claim);
+    if (earlier) {
+      const existing = await getMeeting(earlier.meetingId);
+      if (existing && existing.status !== 'PENDING_UPLOAD') throw new AlreadyUploaded(existing.meetingId);
+      const inFlight = !existing && Date.now() - Date.parse(earlier.createdAt) < CLAIM_IN_FLIGHT_MS;
+      if (existing || inFlight) {
+        // The same recording, not yet arrived: a retry after a failed upload, or a
+        // second tab racing the first. Both get the first meeting and its object, so
+        // there is one meeting whichever upload finishes.
+        return json(200, {
+          meetingId: earlier.meetingId,
+          key: earlier.audioKey,
+          url: await presignUpload(earlier.audioKey, contentType),
+          contentType,
+          mediaFormat,
+          expiresIn: PRESIGN_EXPIRY_SEC,
+        });
+      }
+      // The meeting it became was deleted; uploading the local copy again is a
+      // deliberate act, so it becomes a new meeting.
+      await reclaimRecording(caller.sub, startUtc, durationSec, claim);
+    }
+  }
+
   const attendees = (body.attendees ?? [])
     .map((a) => a.trim())
     .filter(Boolean)
@@ -436,13 +481,15 @@ async function createUpload(caller: Caller, event: FunctionUrlEvent): Promise<Re
   // Makes this team visible to the scheduled reaper.
   await registerTeam(caller.primaryTeam);
 
-  const url = await getSignedUrl(
-    s3,
-    new PutObjectCommand({ Bucket: DATA_BUCKET, Key: key, ContentType: contentType }),
-    { expiresIn: PRESIGN_EXPIRY_SEC },
-  );
+  const url = await presignUpload(key, contentType);
 
   return json(201, { meetingId, key, url, contentType, mediaFormat, expiresIn: PRESIGN_EXPIRY_SEC });
+}
+
+function presignUpload(key: string, contentType: string): Promise<string> {
+  return getSignedUrl(s3, new PutObjectCommand({ Bucket: DATA_BUCKET, Key: key, ContentType: contentType }), {
+    expiresIn: PRESIGN_EXPIRY_SEC,
+  });
 }
 
 async function transcriptRoute(meeting: MeetingItem): Promise<Reply> {

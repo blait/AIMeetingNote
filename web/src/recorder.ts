@@ -70,8 +70,8 @@ export class MeetingRecorder {
   private sessionId = '';
   /** Tracks in-flight IndexedDB writes so stop() can wait for them. */
   private pendingWrites: Array<Promise<unknown>> = [];
-  /** Tells other tabs this recording is live; see `holdRecordingLock`. */
-  private releaseLock?: () => void;
+  /** Tells other tabs this recording is taken; see `holdRecordingLock`. */
+  private releaseLock?: () => Promise<void>;
 
   get state(): 'inactive' | 'recording' | 'paused' {
     return this.recorder?.state ?? 'inactive';
@@ -142,9 +142,10 @@ export class MeetingRecorder {
         updatedAtMs: Date.now(),
       });
     } catch (err) {
-      // Nothing is being recorded, so neither the microphone nor the live marker
-      // may outlast this call.
-      this.release();
+      // Nothing is being recorded, so neither the microphone nor the claim may
+      // outlast this call.
+      this.releaseMedia();
+      void this.releaseClaim();
       throw err;
     }
 
@@ -185,7 +186,9 @@ export class MeetingRecorder {
    * Stops recording and marks the session complete.
    *
    * The audio stays in IndexedDB: the caller uploads it and deletes the session
-   * only on success, so a failed upload is retryable rather than fatal.
+   * only on success, so a failed upload is retryable rather than fatal. The claim
+   * stays too, so no other tab offers the recording while it uploads; the caller
+   * lets go with `releaseClaim` once the upload has settled.
    */
   async stop(): Promise<{ sessionId: string; durationSec: number; startedAtUtc: string; mimeType: string }> {
     const recorder = this.recorder;
@@ -203,7 +206,7 @@ export class MeetingRecorder {
       // requestData flushes whatever is buffered before the final stop event.
       if (recorder.state !== 'inactive') recorder.requestData();
       recorder.stop();
-    }).finally(() => this.release());
+    }).finally(() => this.releaseMedia());
 
     // The last ondataavailable fires around stop; wait for its write to land.
     await Promise.all(this.pendingWrites);
@@ -225,15 +228,21 @@ export class MeetingRecorder {
       this.recorder.onstop = null;
       this.recorder.stop();
     }
-    this.release();
+    this.releaseMedia();
+    void this.releaseClaim();
+  }
+
+  /** Lets other tabs act on the recording again. Safe to call more than once. */
+  async releaseClaim(): Promise<void> {
+    const release = this.releaseLock;
+    this.releaseLock = undefined;
+    await release?.();
   }
 
   /** Stops every track, which is what turns off the browser's recording indicator. */
-  private release(): void {
+  private releaseMedia(): void {
     this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = undefined;
     this.recorder = undefined;
-    this.releaseLock?.();
-    this.releaseLock = undefined;
   }
 }

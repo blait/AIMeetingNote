@@ -1,5 +1,5 @@
 /** DynamoDB single-table access. Key construction lives here so the shape of the table is defined once. */
-import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
+import { ConditionalCheckFailedException, DynamoDBClient } from '@aws-sdk/client-dynamodb';
 import {
   DeleteCommand,
   DynamoDBDocumentClient,
@@ -479,4 +479,78 @@ export async function listTeams(): Promise<string[]> {
     }),
   );
   return ((res.Items ?? []) as Array<{ teamId: string }>).map((i) => i.teamId);
+}
+
+/**
+ * Which meeting a browser recording became.
+ *
+ * The same recording was uploaded twice eight times between September and
+ * December: while the recording tab was still uploading, the pending list in that
+ * tab and in every other tab offered the same recording with an upload button,
+ * and pressing it made a second meeting from identical audio. The page no longer
+ * offers it, but tabs still running an older build do, so the server refuses too.
+ *
+ * A recording is identified by its owner, its start instant — taken from the
+ * recorder's clock, to the millisecond — and its length. The length is part of the
+ * key on purpose: an older build could upload a recording while it was still
+ * running, and that partial copy must not stand in for the finished one, or the
+ * finished one would be refused and its local copy discarded.
+ */
+export interface RecordingClaim {
+  meetingId: string;
+  /** Where the audio goes, so a concurrent request can be pointed at the same object. */
+  audioKey: string;
+  createdAt: string;
+}
+
+const RECORDING_CLAIM_TTL_DAYS = 30;
+
+function recordingClaimKey(owner: string, startUtc: string, durationSec: number) {
+  // Fixed precision: the browser reports seconds as a float, and its two upload
+  // paths read the same stored number, so this only guards against formatting.
+  return { pk: `RECORDING#${owner}#${startUtc}#${durationSec.toFixed(3)}`, sk: 'META' as const };
+}
+
+/**
+ * Records that this recording is becoming `claim.meetingId`. Returns undefined when
+ * the claim was taken, or the earlier claim when the recording was already claimed.
+ */
+export async function claimRecording(
+  owner: string,
+  startUtc: string,
+  durationSec: number,
+  claim: RecordingClaim,
+): Promise<RecordingClaim | undefined> {
+  const key = recordingClaimKey(owner, startUtc, durationSec);
+  const ttl = Math.floor(Date.now() / 1000) + RECORDING_CLAIM_TTL_DAYS * 86_400;
+  try {
+    await doc.send(
+      new PutCommand({
+        TableName: TABLE,
+        Item: { ...key, ...claim, ttl },
+        ConditionExpression: 'attribute_not_exists(pk)',
+      }),
+    );
+    return undefined;
+  } catch (err) {
+    if (!(err instanceof ConditionalCheckFailedException)) throw err;
+  }
+  const res = await doc.send(new GetCommand({ TableName: TABLE, Key: key, ConsistentRead: true }));
+  return res.Item as RecordingClaim | undefined;
+}
+
+/** Points the recording at a new meeting, once the meeting it became was deleted. */
+export async function reclaimRecording(
+  owner: string,
+  startUtc: string,
+  durationSec: number,
+  claim: RecordingClaim,
+): Promise<void> {
+  const ttl = Math.floor(Date.now() / 1000) + RECORDING_CLAIM_TTL_DAYS * 86_400;
+  await doc.send(
+    new PutCommand({
+      TableName: TABLE,
+      Item: { ...recordingClaimKey(owner, startUtc, durationSec), ...claim, ttl },
+    }),
+  );
 }

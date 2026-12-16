@@ -3,7 +3,7 @@
  * and say when it happened.
  */
 import { useEffect, useRef, useState } from 'react';
-import { api, uploadToPresignedUrl } from '../api';
+import { api, isAlreadyUploaded, uploadToPresignedUrl } from '../api';
 import { MeetingRecorder, extensionFor, isRecordingSupported } from '../recorder';
 import { assembleBlob, deleteSession, getSession, updateSession } from '../recordingStore';
 import { formatElapsed, fromLocalInputValue, toLocalInputValue } from '../time';
@@ -102,9 +102,9 @@ export function CaptureBar({
     try {
       const result = await rec.stop();
       recorder.current = null;
-      // No longer live: it may now appear in the pending list.
-      onActiveSessionChange(undefined);
-      onRecordingStored();
+      // Still this tab's until the upload settles. Letting go here put the very
+      // recording being uploaded into the pending list, here and in every other
+      // tab, with an upload button — and pressing it made a second meeting.
 
       const session = await getSession(result.sessionId);
       if (!session) throw new Error('녹음을 찾을 수 없습니다.');
@@ -127,6 +127,10 @@ export function CaptureBar({
     } catch (err) {
       setError(`${(err as Error).message} 아래 목록에서 다시 업로드할 수 있습니다.`);
       setPhase('idle');
+    } finally {
+      // Let go before the list looks again, or it would see the claim still held
+      // and call this tab's own recording busy elsewhere.
+      await rec.releaseClaim();
       onActiveSessionChange(undefined);
       onRecordingStored();
     }
@@ -157,14 +161,19 @@ export function CaptureBar({
   ) {
     setProgress(0);
     try {
-      // Browsers report .m4a as audio/x-m4a, audio/mp4, or nothing at all, so we
-      // reuse the exact Content-Type the server signed.
-      const { url, contentType } = await api.createUpload({
-        filename: file.name,
-        contentType: file.type || 'application/octet-stream',
-        ...opts,
-      });
-      await uploadToPresignedUrl(url, file, contentType, setProgress);
+      try {
+        // Browsers report .m4a as audio/x-m4a, audio/mp4, or nothing at all, so we
+        // reuse the exact Content-Type the server signed.
+        const { url, contentType } = await api.createUpload({
+          filename: file.name,
+          contentType: file.type || 'application/octet-stream',
+          ...opts,
+        });
+        await uploadToPresignedUrl(url, file, contentType, setProgress);
+      } catch (err) {
+        // The server has this recording already, so there is nothing left to send.
+        if (!(sessionId && isAlreadyUploaded(err))) throw err;
+      }
       // Only delete the local copy after the bytes are safely in S3.
       if (sessionId) {
         await deleteSession(sessionId);

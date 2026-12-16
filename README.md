@@ -374,6 +374,7 @@ python3 scripts/verify-template.py       # 합성된 템플릿 검사
 COGNITO_ID_TOKEN=<admin token> MEETING_ID=<id> \
   bash scripts/verify-team-isolation.sh  # 팀 격리 (임시 계정 생성·삭제)
 .venv/bin/python scripts/verify-mcp-isolation.py   # MCP 격리 32항목 (임시 계정·팀·합성 회의)
+.venv/bin/python scripts/verify-recording-dedupe.py # 녹음 1건 = 회의 1건 (임시 계정, 오디오 업로드 없음)
 ```
 
 `verify-mcp-isolation.py`는 키 발급부터 에이전트 호출까지 실제 경로로 확인한다: 남의 회의·위조한
