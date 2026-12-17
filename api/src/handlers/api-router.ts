@@ -30,6 +30,7 @@ import {
   registerTeam,
   reindexShares,
   setMeetingTeams,
+  teamNameUsed,
   updateMeeting,
 } from '../lib/ddb';
 import type { MeetingItem, TimeSource } from '../lib/ddb';
@@ -43,6 +44,7 @@ import {
   changeOwnPassword,
   deleteUser,
   IdentityLookupFailed,
+  createTeam,
   inviteUser,
   listTeamGroups,
   listUsers,
@@ -51,6 +53,7 @@ import {
   removeFromTeam,
   resetTemporaryPassword,
   UserError,
+  validateTeamId,
   verifyOwnPassword,
 } from '../lib/users';
 import { DATA_BUCKET, getJson, getText, putText, s3 } from '../lib/s3io';
@@ -150,6 +153,7 @@ export const handler = async (event: FunctionUrlEvent): Promise<Reply> => {
     if (method === 'GET' && path === '/meetings') return await listRoute(caller, query);
     if (method === 'POST' && path === '/uploads') return await createUpload(caller, event);
     if (method === 'POST' && path === '/invitations') return await invitationRoute(caller, event);
+    if (method === 'POST' && path === '/teams') return await createTeamRoute(caller, event);
 
     // Everything below manages users, so it is admin-only.
     if (path === '/admin/users' || path.startsWith('/admin/users/')) {
@@ -365,6 +369,26 @@ async function invitationRoute(caller: Caller, event: FunctionUrlEvent): Promise
   // Who let whom in is worth being able to answer later; the invitee is in Cognito.
   console.log(`Invitation: invitedBy=${caller.sub} team=${teamId}`);
   return json(201, { user });
+}
+
+/**
+ * Lets any signed-in user start a team, with themselves as its first member.
+ *
+ * Bounded like invitations: a new name only. An existing team or one that ever
+ * existed is refused, since either would let the creator read what it holds.
+ */
+async function createTeamRoute(caller: Caller, event: FunctionUrlEvent): Promise<Reply> {
+  const body = parseBody<{ teamId?: string }>(event);
+  if (!body.teamId) throw new BadRequest('teamId is required');
+  const teamId = validateTeamId(body.teamId);
+  if (await teamNameUsed(teamId)) {
+    throw new UserError('예전에 쓰던 팀 이름이라 새로 만들 수 없습니다. 다른 이름을 골라 주세요');
+  }
+  await createTeam(teamId, caller.email ?? caller.sub);
+  // Makes the team visible to the scheduled reaper, and marks the name as used.
+  await registerTeam(teamId);
+  console.log(`Team created: teamId=${teamId} by=${caller.sub}`);
+  return json(201, { teamId });
 }
 
 /** What a scope id may look like: a team id as `users.ts` creates them, or 나만 보기. */

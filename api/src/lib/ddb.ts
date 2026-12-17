@@ -579,3 +579,28 @@ export async function putPreferences(sub: string, prefs: Preferences): Promise<v
     }),
   );
 }
+
+/**
+ * Whether a team id has ever been in use.
+ *
+ * Deleting a team's Cognito group leaves its meetings and share pointers indexed
+ * under its id, so re-creating the name would give the new team — and whoever made
+ * it — everything the old one held. The team registry and the calendar index are
+ * both checked: either one is enough to say the name has a past.
+ */
+export async function teamNameUsed(teamId: string): Promise<boolean> {
+  const registered = await doc.send(
+    new GetCommand({ TableName: TABLE, Key: { pk: 'TEAMS', sk: `TEAM#${teamId}` } }),
+  );
+  if (registered.Item) return true;
+  const indexed = await doc.send(
+    new QueryCommand({
+      TableName: TABLE,
+      IndexName: 'gsi1',
+      KeyConditionExpression: 'gsi1pk = :p',
+      ExpressionAttributeValues: { ':p': `TEAM#${teamId}` },
+      Limit: 1,
+    }),
+  );
+  return (indexed.Items?.length ?? 0) > 0;
+}

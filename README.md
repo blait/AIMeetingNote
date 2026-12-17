@@ -77,9 +77,13 @@
   단다. 검색창 아래 드롭다운으로 한 범위만 골라 보고, 옆의 **색상**으로 범위별 색을 바꾼다. 색은
   계정에 저장되어 어느 기기에서나 같다.
 
-### 사용자 초대
+### 팀 만들기 · 사용자 초대
 
-우측 상단 `···` → **사용자 초대**. 팀에 속한 사람이면 누구나 쓸 수 있다.
+우측 상단 `···` → **팀 만들기 · 사용자 초대**. 누구나 쓸 수 있다.
+
+- **새 팀 만들기** — 만든 사람이 첫 팀원이 된다. 이미 있는 이름이나 예전에 쓰던 이름은 쓸 수
+  없다. 지운 팀의 회의는 팀 이름을 그대로 달고 남아 있어서, 같은 이름을 다시 만들면 그 회의가
+  새 팀에 보이기 때문이다.
 
 - 내가 속한 팀으로만 초대할 수 있고, 관리자 권한은 줄 수 없다. 이미 계정이 있는 사람은 관리자가
   팀에 추가한다.
@@ -388,7 +392,7 @@ COGNITO_ID_TOKEN=<admin token> MEETING_ID=<id> \
   bash scripts/verify-team-isolation.sh  # 팀 격리 (임시 계정 생성·삭제)
 .venv/bin/python scripts/verify-mcp-isolation.py   # MCP 격리 32항목 (임시 계정·팀·합성 회의)
 .venv/bin/python scripts/verify-recording-dedupe.py # 녹음 1건 = 회의 1건 (임시 계정, 오디오 업로드 없음)
-.venv/bin/python scripts/verify-invite-and-preferences.py # 초대 범위·색상 저장 (임시 계정·팀)
+.venv/bin/python scripts/verify-invite-and-preferences.py # 팀 생성·초대 범위·색상 저장 (임시 계정·팀)
 ```
 
 `verify-mcp-isolation.py`는 키 발급부터 에이전트 호출까지 실제 경로로 확인한다: 남의 회의·위조한

@@ -175,6 +175,49 @@ export async function listUsers(): Promise<ManagedUser[]> {
   return users.sort((a, b) => (a.email ?? '').localeCompare(b.email ?? ''));
 }
 
+/**
+ * Creates a team for a member and makes them its first member.
+ *
+ * Unlike `ensureTeamGroup`, an existing name is an error, not a no-op: anyone may
+ * call this, and joining an existing team this way would hand them everything it
+ * holds. CreateGroup is the check, so two people racing for one name cannot both
+ * get it. The caller must also have ruled out names that were used before (see
+ * `teamNameUsed`), since a deleted team's meetings keep its id.
+ */
+export async function createTeam(teamId: string, username: string): Promise<string> {
+  const clean = validateTeamId(teamId);
+  try {
+    await cognito.send(
+      new CreateGroupCommand({
+        UserPoolId: USER_POOL_ID,
+        GroupName: `${TEAM_GROUP_PREFIX}${clean}`,
+        Description: `Team ${clean}`,
+      }),
+    );
+  } catch (err) {
+    if (err instanceof GroupExistsException) {
+      throw new UserError('이미 있는 팀 이름입니다. 다른 이름을 골라 주세요');
+    }
+    throw err;
+  }
+  try {
+    await cognito.send(
+      new AdminAddUserToGroupCommand({
+        UserPoolId: USER_POOL_ID,
+        Username: username,
+        GroupName: `${TEAM_GROUP_PREFIX}${clean}`,
+      }),
+    );
+  } catch (err) {
+    // Not rolled back: that would need DeleteGroup, which would let this role
+    // delete any group, admins included. The empty team is harmless and an admin
+    // can add the creator to it.
+    console.error(`Team ${clean} created but ${username} could not be added: ${(err as Error).message}`);
+    throw new UserError('팀은 만들었지만 팀원으로 넣지 못했습니다. 관리자에게 이 팀에 추가해 달라고 해 주세요');
+  }
+  return clean;
+}
+
 /** Creates the group if it is missing, so inviting into a new team just works. */
 export async function ensureTeamGroup(teamId: string): Promise<void> {
   try {

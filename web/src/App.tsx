@@ -309,8 +309,8 @@ export function App({ config }: { config: AppConfig }) {
                   >
                     AI 에이전트 연결{showAgents ? ' 닫기' : ''}
                   </button>
-                  {/* Anyone in a team may invite into it; with no team there is nowhere to invite to. */}
-                  {(session?.teams.length ?? 0) > 0 && (
+                  {/* Anyone may start a team, and invite into the teams they are in. */}
+                  {session && (
                     <button
                       className={showInvite ? 'on' : ''}
                       onClick={() => {
@@ -320,7 +320,7 @@ export function App({ config }: { config: AppConfig }) {
                         setShowMenu(false);
                       }}
                     >
-                      사용자 초대{showInvite ? ' 닫기' : ''}
+                      팀 만들기 · 사용자 초대{showInvite ? ' 닫기' : ''}
                     </button>
                   )}
                   {session?.isAdmin && (
@@ -442,7 +442,11 @@ export function App({ config }: { config: AppConfig }) {
           {showAgents ? (
             <AgentKeysPanel mcpUrl={mcpUrl} onClose={() => setShowAgents(false)} />
           ) : showInvite && session ? (
-            <InvitePanel teams={session.teams} onClose={() => setShowInvite(false)} />
+            <InvitePanel
+              teams={session.teams}
+              onTeamCreated={async () => setSession(await api.session())}
+              onClose={() => setShowInvite(false)}
+            />
           ) : showAdmin && session?.isAdmin ? (
             <AdminPanel
               currentEmail={session.email}

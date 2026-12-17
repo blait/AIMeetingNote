@@ -315,6 +315,11 @@ export const api = {
     return asJson(await request('/invitations', { method: 'POST', body: args }));
   },
 
+  /** Starts a team with the caller as its first member. Only names never used before. */
+  async createTeam(teamId: string): Promise<{ teamId: string }> {
+    return asJson(await request('/teams', { method: 'POST', body: { teamId } }));
+  },
+
   /** The signed-in user's own display settings. */
   async preferences(): Promise<Preferences> {
     return asJson(await request('/preferences'));
