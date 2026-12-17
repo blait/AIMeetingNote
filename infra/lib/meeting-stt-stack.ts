@@ -4,12 +4,14 @@ import {
   aws_cloudfront_origins as origins,
   aws_cognito as cognito,
   aws_dynamodb as dynamodb,
+  aws_ec2 as ec2,
   aws_events as events,
   aws_events_targets as targets,
   aws_iam as iam,
   aws_lambda as lambda,
   aws_lambda_nodejs as nodejs,
   aws_logs as logs,
+  aws_neptune as neptune,
   aws_s3 as s3,
   aws_s3_deployment as s3deploy,
   aws_ssm as ssm,
@@ -195,12 +197,103 @@ export class MeetingSttStack extends cdk.Stack {
         }),
       });
 
+    // ------------------------------------------------------------------ graph
+    // The knowledge graph lives in Neptune, inside a VPC with no way out: no NAT,
+    // no internet gateway, no endpoints. The one function in it, GraphFn, reaches
+    // only Neptune, and every other function reaches the graph by invoking GraphFn.
+    // Neptune authenticates requests by IAM, so there is no password anywhere.
+    const graphVpc = new ec2.Vpc(this, 'GraphVpc', {
+      maxAzs: 2,
+      natGateways: 0,
+      subnetConfiguration: [{ name: 'isolated', subnetType: ec2.SubnetType.PRIVATE_ISOLATED, cidrMask: 24 }],
+    });
+    const graphFnSg = new ec2.SecurityGroup(this, 'GraphFnSg', {
+      vpc: graphVpc,
+      allowAllOutbound: false,
+      description: 'GraphFn: SPARQL to Neptune only',
+    });
+    const neptuneSg = new ec2.SecurityGroup(this, 'NeptuneSg', {
+      vpc: graphVpc,
+      allowAllOutbound: false,
+      description: 'Neptune: SPARQL from GraphFn only',
+    });
+    neptuneSg.addIngressRule(graphFnSg, ec2.Port.tcp(8182), 'SPARQL from GraphFn');
+    graphFnSg.addEgressRule(neptuneSg, ec2.Port.tcp(8182), 'SPARQL to Neptune');
+
+    const neptuneSubnets = new neptune.CfnDBSubnetGroup(this, 'NeptuneSubnets', {
+      dbSubnetGroupDescription: 'Knowledge graph, isolated subnets',
+      subnetIds: graphVpc.isolatedSubnets.map((sn) => sn.subnetId),
+    });
+    const graphCluster = new neptune.CfnDBCluster(this, 'GraphCluster', {
+      engineVersion: '1.5.0.1',
+      iamAuthEnabled: true,
+      storageEncrypted: true,
+      deletionProtection: true,
+      backupRetentionPeriod: 7,
+      dbSubnetGroupName: neptuneSubnets.ref,
+      vpcSecurityGroupIds: [neptuneSg.securityGroupId],
+    });
+    // A stack change that would remove the cluster leaves a final snapshot.
+    graphCluster.applyRemovalPolicy(RemovalPolicy.SNAPSHOT);
+    // The smallest instance: the graph is kilobytes per meeting, and t4g.medium
+    // ($0.093/h on demand) is cheaper than Serverless, which cannot go below 1 NCU.
+    new neptune.CfnDBInstance(this, 'GraphInstance', {
+      dbInstanceClass: 'db.t4g.medium',
+      dbClusterIdentifier: graphCluster.ref,
+      autoMinorVersionUpgrade: true,
+    });
+
+    const graphFn = makeFn('GraphFn', 'graph', {
+      memorySize: 512,
+      timeout: Duration.seconds(60),
+      vpc: graphVpc,
+      vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },
+      securityGroups: [graphFnSg],
+      environment: { NEPTUNE_ENDPOINT: graphCluster.attrEndpoint, NEPTUNE_PORT: graphCluster.attrPort },
+    });
+    graphFn.addToRolePolicy(
+      new iam.PolicyStatement({
+        actions: [
+          'neptune-db:connect',
+          'neptune-db:ReadDataViaQuery',
+          'neptune-db:WriteDataViaQuery',
+          'neptune-db:DeleteDataViaQuery',
+        ],
+        resources: [`arn:aws:neptune-db:${this.region}:${this.account}:${graphCluster.attrClusterResourceId}/*`],
+      }),
+    );
+
+    // A `global.` inference profile can route to any region, so the
+    // foundation-model resource must be region-wildcarded. Granting only the
+    // profile ARN is the most common Bedrock permission failure.
+    const bedrockInvoke = new iam.PolicyStatement({
+      actions: ['bedrock:InvokeModel', 'bedrock:InvokeModelWithResponseStream'],
+      resources: [
+        `arn:aws:bedrock:${this.region}:${this.account}:inference-profile/${BEDROCK_MODEL_ID}`,
+        'arn:aws:bedrock:*::foundation-model/anthropic.claude-opus-5-5',
+        'arn:aws:bedrock:::foundation-model/anthropic.claude-opus-5-5',
+      ],
+    });
+
+    // Outside the VPC: it needs Bedrock, S3 and DynamoDB, and invokes GraphFn to write.
+    const extractGraphFn = makeFn('ExtractGraphFn', 'extract-graph', {
+      memorySize: 512,
+      timeout: Duration.minutes(15),
+      // Invoked asynchronously after each note. A failure is recorded on the meeting
+      // (graphStatus FAILED); an automatic retry would only pay for the same answer twice.
+      retryAttempts: 0,
+      environment: { ...commonEnv, GRAPH_FUNCTION_NAME: graphFn.functionName },
+    });
+    extractGraphFn.addToRolePolicy(bedrockInvoke);
+    graphFn.grantInvoke(extractGraphFn);
+
     const summarizeFn = makeFn('SummarizeFn', 'summarize', {
       memorySize: 512,
       // Bedrock on a long transcript, plus the map-reduce path for outliers.
       timeout: Duration.minutes(15),
-      environment: commonEnv,
+      environment: { ...commonEnv, EXTRACT_FUNCTION_NAME: extractGraphFn.functionName },
     });
+    extractGraphFn.grantInvoke(summarizeFn);
 
     /**
      * Launches the GPU worker that re-transcribes with Qwen3-ASR.
@@ -263,8 +356,10 @@ export class MeetingSttStack extends cdk.Stack {
         USER_POOL_ID: userPool.userPoolId,
         SUMMARIZE_FUNCTION_NAME: summarizeFn.functionName,
         CONFIG_PARAM_PREFIX: configPrefix,
+        GRAPH_FUNCTION_NAME: graphFn.functionName,
       },
     });
+    graphFn.grantInvoke(apiFn);
 
     apiFn.addToRolePolicy(
       new iam.PolicyStatement({
@@ -342,8 +437,12 @@ export class MeetingSttStack extends cdk.Stack {
         TABLE_NAME: table.tableName,
         DATA_BUCKET: dataBucket.bucketName,
         USER_POOL_ID: userPool.userPoolId,
+        GRAPH_FUNCTION_NAME: graphFn.functionName,
       },
       statements: [
+        // The graph tools read through GraphFn, which reads only the graphs of
+        // meetings this server has already decided the key may read.
+        new iam.PolicyStatement({ actions: ['lambda:InvokeFunction'], resources: [graphFn.functionArn] }),
         new iam.PolicyStatement({
           actions: ['dynamodb:GetItem', 'dynamodb:Query'],
           resources: [table.tableArn, `${table.tableArn}/index/gsi1`],
@@ -488,6 +587,9 @@ export class MeetingSttStack extends cdk.Stack {
     table.grantReadWriteData(transcribeCompleteFn);
     table.grantReadWriteData(summarizeFn);
     table.grantReadWriteData(reaperFn);
+    table.grantReadWriteData(extractGraphFn);
+    dataBucket.grantRead(extractGraphFn, 'transcripts/*');
+    dataBucket.grantRead(extractGraphFn, 'notes/*');
 
     // The API presigns uploads, so it needs the PutObject permission it is
     // signing for; it reads back only the derived text artifacts.
@@ -528,19 +630,7 @@ export class MeetingSttStack extends cdk.Stack {
       );
     }
 
-    // A `global.` inference profile can route to any region, so the
-    // foundation-model resource must be region-wildcarded. Granting only the
-    // profile ARN is the most common Bedrock permission failure.
-    summarizeFn.addToRolePolicy(
-      new iam.PolicyStatement({
-        actions: ['bedrock:InvokeModel', 'bedrock:InvokeModelWithResponseStream'],
-        resources: [
-          `arn:aws:bedrock:${this.region}:${this.account}:inference-profile/${BEDROCK_MODEL_ID}`,
-          'arn:aws:bedrock:*::foundation-model/anthropic.claude-opus-5-5',
-          'arn:aws:bedrock:::foundation-model/anthropic.claude-opus-5-5',
-        ],
-      }),
-    );
+    summarizeFn.addToRolePolicy(bedrockInvoke);
 
 
     summarizeFn.grantInvoke(transcribeCompleteFn);

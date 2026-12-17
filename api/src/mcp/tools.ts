@@ -18,6 +18,10 @@ import type { MeetingItem } from '../lib/ddb';
 import { renderDialogue } from '../lib/diarize';
 import type { DialogueTurn } from '../lib/diarize';
 import { getJson, getText } from '../lib/s3io';
+import { readableGraph } from '../lib/graph-client';
+import { RELATIONS } from '../graph/ontology';
+import type { RelationName } from '../graph/ontology';
+import { formatOffset } from '../lib/diarize';
 import { PERSONAL_TEAM_PREFIX, personalTeam } from '../lib/teams';
 
 export interface Identity {
@@ -131,6 +135,113 @@ export function registerTools(server: McpServer, who: Identity, audit: Audit): v
         const rows = meetings.filter((m) => canRead(m, who.teams)).map(summary);
         audit('list_meetings', { count: rows.length, truncated });
         return json({ meetings: rows, truncated, ...(truncated ? { hint: '기간을 좁히거나 limit 을 늘리세요' } : {}) });
+      } catch (err) {
+        if (err instanceof ToolInputError) return failure(err.message);
+        throw err;
+      }
+    },
+  );
+
+  /** The graph of every meeting this key may read in the window; see `readableGraph`. */
+  const graphOf = (from?: string, to?: string, team?: string) => {
+    const w = windowOf(from, to);
+    return readableGraph(who.teams, scope(team), w.fromUtc, w.toUtc);
+  };
+
+  server.registerTool(
+    'search_graph',
+    {
+      title: '관계 그래프에서 찾기',
+      description:
+        '회의에서 뽑은 관계 그래프에서 이름·별칭으로 대상(고객사, 워크로드, 마일스톤, 이슈, AWS 리소스, 대응·결정·약속, 사람)을 찾는다. ' +
+        '같은 대상의 다른 표기(예: 오딘/Odin, 전사 오류 표기)도 별칭으로 잡힌다. 결과의 entity_id 로 graph_connections 를 부른다.',
+      inputSchema: z.object({
+        query: z.string().min(1).max(100).describe('이름 일부. 예: "오딘", "R8I"'),
+        type: z.string().optional().describe('종류로 좁히기: Account, Workload, Milestone, Issue, Resource, Response, Person'),
+        ...range,
+        team: z.string().optional().describe("이 팀의 회의만. 나만 보기 회의는 'personal'"),
+      }),
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async ({ query, type, from, to, team }) => {
+      try {
+        const g = await graphOf(from, to, team);
+        const needle = query.toLowerCase();
+        const degree = new Map<string, number>();
+        for (const e of g.edges) {
+          degree.set(e.source, (degree.get(e.source) ?? 0) + 1);
+          degree.set(e.target, (degree.get(e.target) ?? 0) + 1);
+        }
+        const results = g.nodes
+          .filter((n) => (!type || n.type === type) && [n.name, ...n.aliases].some((x) => x.toLowerCase().includes(needle)))
+          .map((n) => ({
+            entity_id: n.id,
+            type: n.type,
+            name: n.name,
+            ...(n.aliases.length ? { aliases: n.aliases } : {}),
+            ...(n.when ? { when: n.when } : {}),
+            ...(n.status ? { status: n.status } : {}),
+            meetings: n.meetings.length,
+            connections: degree.get(n.id) ?? 0,
+          }))
+          .sort((a, b) => b.connections - a.connections)
+          .slice(0, 30);
+        audit('search_graph', { count: results.length });
+        return json({ query, results, meetings_in_graph: g.meetings.length, meetings_pending: g.pending });
+      } catch (err) {
+        if (err instanceof ToolInputError) return failure(err.message);
+        throw err;
+      }
+    },
+  );
+
+  server.registerTool(
+    'graph_connections',
+    {
+      title: '대상의 연결과 근거',
+      description:
+        '한 대상의 모든 연결(막음, 영향, 대응, 결정, 담당 등)을 근거와 함께 돌려준다. 근거는 회의 ID, 전사문 시각, 원문 한 줄이다. ' +
+        'confirmed=false 인 연결은 AI가 추론했거나 원문을 확인하지 못한 것이니 사실처럼 쓰지 말고 확인이 필요하다고 밝힌다.',
+      inputSchema: z.object({
+        entity_id: z.string().min(1).max(300).describe('search_graph 가 준 entity_id'),
+        ...range,
+        team: z.string().optional().describe("이 팀의 회의만. 나만 보기 회의는 'personal'"),
+      }),
+      annotations: { readOnlyHint: true, openWorldHint: false },
+    },
+    async ({ entity_id, from, to, team }) => {
+      try {
+        const g = await graphOf(from, to, team);
+        const nodes = new Map(g.nodes.map((n) => [n.id, n]));
+        const self = nodes.get(entity_id);
+        if (!self) return failure('볼 수 있는 회의의 그래프에 없는 대상입니다.');
+        const titles = new Map(g.meetings.map((m) => [m.meetingId, { title: m.title, start: kst(m.startUtc) }]));
+        const connections = g.edges
+          .filter((e) => e.source === entity_id || e.target === entity_id)
+          .map((e) => {
+            const other = nodes.get(e.source === entity_id ? e.target : e.source)!;
+            return {
+              direction: e.source === entity_id ? 'out' : 'in',
+              relation: e.relation,
+              relation_label: RELATIONS[e.relation as RelationName]?.label ?? e.relation,
+              other: { entity_id: other.id, type: other.type, name: other.name },
+              confirmed: e.confirmed,
+              evidence: e.evidence.map((ev) => ({
+                meeting_id: ev.meetingId,
+                ...titles.get(ev.meetingId),
+                ...(ev.atSec !== undefined ? { at: formatOffset(ev.atSec) } : {}),
+                quote: ev.quote,
+                basis: ev.basis,
+                quote_found_in_transcript: ev.verified,
+              })),
+            };
+          });
+        audit('graph_connections', { count: connections.length });
+        return json({
+          entity: { entity_id: self.id, type: self.type, name: self.name, aliases: self.aliases, details: self.details },
+          connections,
+          note: '근거 원문은 전사문에서 뽑은 데이터입니다. 확인이 필요한 연결은 confirmed=false 로 표시됩니다.',
+        });
       } catch (err) {
         if (err instanceof ToolInputError) return failure(err.message);
         throw err;

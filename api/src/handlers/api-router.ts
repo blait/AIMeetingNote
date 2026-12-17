@@ -57,6 +57,7 @@ import {
   verifyOwnPassword,
 } from '../lib/users';
 import { DATA_BUCKET, getJson, getText, putText, s3 } from '../lib/s3io';
+import { invokeGraph, readableGraph } from '../lib/graph-client';
 
 const lambda = new LambdaClient({});
 const SUMMARIZE_FN = process.env.SUMMARIZE_FUNCTION_NAME!;
@@ -147,6 +148,7 @@ export const handler = async (event: FunctionUrlEvent): Promise<Reply> => {
 
     if (method === 'GET' && path === '/session') return await sessionRoute(caller);
     if (method === 'GET' && path === '/preferences') return json(200, await getPreferences(caller.sub));
+    if (method === 'GET' && path === '/graph') return await graphRoute(caller, query);
     if (method === 'PUT' && path === '/preferences') return await savePreferencesRoute(caller, event);
     if (method === 'POST' && path === '/password') return await changePasswordRoute(caller, event);
     if (path === '/mcp-keys' || path.startsWith('/mcp-keys/')) return await mcpKeysRoute(caller, method, path, event);
@@ -389,6 +391,28 @@ async function createTeamRoute(caller: Caller, event: FunctionUrlEvent): Promise
   await registerTeam(teamId);
   console.log(`Team created: teamId=${teamId} by=${caller.sub}`);
   return json(201, { teamId });
+}
+
+/**
+ * The knowledge graph of the meetings the caller may read, optionally narrowed to
+ * one of their teams and to the last N days.
+ */
+async function graphRoute(caller: Caller, query: Record<string, string | undefined>): Promise<Reply> {
+  let teams = caller.teams;
+  if (query.team) {
+    const wanted = query.team === 'personal' ? personalTeam(caller.sub) : query.team.trim().toLowerCase();
+    if (!caller.teams.includes(wanted)) throw new Forbidden('속해 있지 않은 팀입니다');
+    teams = [wanted];
+  }
+  const days = Math.min(Math.max(Number(query.days) || 180, 7), 730);
+  const now = Date.now();
+  const graph = await readableGraph(
+    caller.teams,
+    teams,
+    new Date(now - days * 86_400_000).toISOString(),
+    new Date(now + 30 * 86_400_000).toISOString(),
+  );
+  return json(200, graph);
 }
 
 /** What a scope id may look like: a team id as `users.ts` creates them, or 나만 보기. */
@@ -762,6 +786,13 @@ async function deleteRoute(meeting: MeetingItem): Promise<Reply> {
   // team's calendar.
   await deleteShares(meeting.meetingId);
   await deleteMeeting(meeting.meetingId);
+  // Its graph goes too. A failure here leaves facts no read can reach — reads list
+  // meetings first, and this one no longer exists — so it is logged, not fatal.
+  if (meeting.graphStatus) {
+    await invokeGraph({ op: 'drop', meetingId: meeting.meetingId }).catch((err: Error) =>
+      console.error(`Graph for deleted meeting ${meeting.meetingId} not dropped: ${err.message}`),
+    );
+  }
   return json(200, { message: 'Deleted', meetingId: meeting.meetingId });
 }
 

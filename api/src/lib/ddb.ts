@@ -116,6 +116,14 @@ export interface MeetingItem {
   refineFailure?: string;
   noteKey?: string;
   notePreview?: string;
+  /**
+   * Whether this meeting's facts are in the knowledge graph. Only meetings marked
+   * DONE are read into a graph view; FAILED keeps the reason in `graphError`.
+   */
+  graphStatus?: 'DONE' | 'FAILED';
+  graphError?: string;
+  graphExtractedAt?: string;
+  graphCounts?: Record<string, number>;
   /** Set when a human edited the note, so regeneration can warn before discarding it. */
   noteEditedAt?: string;
   speakers?: string[];

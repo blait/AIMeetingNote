@@ -45,6 +45,46 @@ export interface ManagedUser {
   isAdmin: boolean;
 }
 
+/** One thing in the knowledge graph: a customer, workload, milestone, issue, resource, response or person. */
+export interface GraphNode {
+  id: string;
+  type: 'Account' | 'Workload' | 'Milestone' | 'Issue' | 'Resource' | 'Response' | 'Person';
+  name: string;
+  aliases: string[];
+  details: string[];
+  kind?: string;
+  status?: string;
+  when?: string;
+  /** Meetings that mention it — always ones the caller may read. */
+  meetings: string[];
+}
+
+export interface GraphEvidence {
+  meetingId: string;
+  quote?: string;
+  atSec?: number;
+  basis: 'stated' | 'inferred';
+  /** The quote was found word for word in the transcript. */
+  verified: boolean;
+}
+
+export interface GraphEdge {
+  source: string;
+  target: string;
+  relation: string;
+  /** Stated in a meeting and backed by a quote found in its transcript. */
+  confirmed: boolean;
+  evidence: GraphEvidence[];
+}
+
+export interface GraphResponse {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  meetings: Array<{ meetingId: string; title: string; startUtc: string; teams: string[] }>;
+  /** Readable meetings whose facts are not in the graph yet. */
+  pending: number;
+}
+
 /** Display settings that follow the user from device to device. */
 export interface Preferences {
   /** Scope id (a team id, or `personal` for 나만 보기) → `#rrggbb`. */
@@ -318,6 +358,14 @@ export const api = {
   /** Starts a team with the caller as its first member. Only names never used before. */
   async createTeam(teamId: string): Promise<{ teamId: string }> {
     return asJson(await request('/teams', { method: 'POST', body: { teamId } }));
+  },
+
+  /** The knowledge graph of the meetings the caller may read. */
+  async graph(opts: { team?: string; days?: number } = {}): Promise<GraphResponse> {
+    const q = new URLSearchParams();
+    if (opts.team) q.set('team', opts.team);
+    if (opts.days) q.set('days', String(opts.days));
+    return asJson(await request(`/graph${q.size ? `?${q}` : ''}`));
   },
 
   /** The signed-in user's own display settings. */

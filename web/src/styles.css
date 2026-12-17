@@ -1115,3 +1115,56 @@ button.back { margin-bottom: 8px; padding-left: 4px; }
   margin-top: 2px;
   border-top: 1px solid var(--border);
 }
+
+/* ------------------------------------------------------------ knowledge graph */
+.graph-panel { display: flex; flex-direction: column; min-height: 0; height: 100%; max-width: none; }
+.graph-lead { margin: 4px 0 10px; max-width: 900px; }
+.graph-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.graph-toolbar select, .graph-toolbar input[type='search'] { font-size: 13px; padding: 5px 9px; }
+.graph-toolbar input[type='search'] { min-width: 180px; }
+.graph-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--text-dim); cursor: pointer; }
+.graph-types { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 10px; }
+.graph-type { display: inline-flex; align-items: center; gap: 6px; }
+.graph-type.off { opacity: 0.4; text-decoration: line-through; }
+.graph-type .swatch { display: inline-block; width: 18px; height: 11px; border: 1.5px solid; }
+.graph-body { display: flex; gap: 12px; flex: 1; min-height: 480px; }
+.graph-canvas {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+.graph-canvas svg { display: block; width: 100%; height: 100%; min-height: 480px; cursor: grab; touch-action: none; }
+.graph-canvas svg:active { cursor: grabbing; }
+.graph-canvas .empty { padding: 40px; text-align: center; }
+.graph-foot { position: absolute; left: 10px; bottom: 8px; pointer-events: none; }
+.gnode { cursor: pointer; }
+.gnode-type { font-size: 10px; fill: var(--muted); }
+.gnode-name { font-size: 12.5px; font-weight: 600; fill: var(--text); }
+.gnode.dim, .gedge.dim { opacity: 0.18; }
+.gnode.hit rect { stroke: #f2f4f7; stroke-width: 2.5; }
+.gedge-label { font-size: 11px; fill: var(--text-dim); paint-order: stroke; stroke: var(--surface); stroke-width: 4px; }
+.graph-side {
+  width: 360px;
+  flex: 0 0 360px;
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px 14px;
+}
+.gs-head { display: flex; flex-direction: column; gap: 3px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+.gs-head strong { font-size: 15px; }
+.gs-list { display: flex; flex-direction: column; gap: 12px; padding-top: 10px; }
+.gs-edge { display: flex; flex-direction: column; gap: 6px; }
+.gs-rel { font-size: 13px; }
+.gs-flag { margin-left: 6px; font-size: 11px; color: var(--working); border: 1px dashed var(--working); border-radius: 4px; padding: 0 5px; }
+.gs-ev { padding-left: 10px; border-left: 2px solid var(--border); font-size: 12px; }
+.gs-edge.unconfirmed .gs-ev { border-left-style: dashed; }
+.gs-ev q { display: block; color: var(--text-dim); line-height: 1.5; }
+.gs-src { margin-top: 2px; }
+button.linklike { background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; font: inherit; text-align: left; white-space: normal; }
+button.linklike:hover:not(:disabled) { background: none; text-decoration: underline; }

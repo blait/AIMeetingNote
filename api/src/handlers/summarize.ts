@@ -1,4 +1,5 @@
 /** Generates the meeting note, and the calendar title, from the dialogue. */
+import { InvokeCommand, LambdaClient } from '@aws-sdk/client-lambda';
 import { getMeeting, updateMeeting } from '../lib/ddb';
 import { formatOffset, renderDialogue } from '../lib/diarize';
 import type { DialogueTurn } from '../lib/diarize';
@@ -19,6 +20,29 @@ import {
   splitTitle,
 } from '../lib/prompt';
 import { getJson, getText, putJson, putText } from '../lib/s3io';
+
+const lambda = new LambdaClient({});
+const EXTRACT_FN = process.env.EXTRACT_FUNCTION_NAME;
+
+/**
+ * Starts the knowledge-graph extraction for a meeting whose note just landed.
+ * Fire and forget: the graph is a view over notes, and its failure must never
+ * cost the note, so nothing here can throw.
+ */
+async function startGraphExtraction(meetingId: string): Promise<void> {
+  if (!EXTRACT_FN) return;
+  try {
+    await lambda.send(
+      new InvokeCommand({
+        FunctionName: EXTRACT_FN,
+        InvocationType: 'Event',
+        Payload: Buffer.from(JSON.stringify({ meetingId })),
+      }),
+    );
+  } catch (err) {
+    console.warn(`Could not start graph extraction for ${meetingId}: ${(err as Error).message}`);
+  }
+}
 
 interface SummarizeEvent {
   /**
@@ -195,6 +219,7 @@ export const handler = async (event: SummarizeEvent): Promise<void> => {
     });
 
     console.log(`Note written for ${meetingId}: title="${title ?? '(none)'}" ${body.length} chars`);
+    await startGraphExtraction(meetingId);
   } catch (err) {
     const reason = `Summarization failed: ${(err as Error).message}`;
     console.error(reason);

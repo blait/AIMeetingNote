@@ -14,6 +14,7 @@ import { PendingRecordings } from './components/PendingRecordings';
 import { AdminPanel } from './components/AdminPanel';
 import { AgentKeysPanel } from './components/AgentKeysPanel';
 import { InvitePanel } from './components/InvitePanel';
+import { GraphPanel } from './components/GraphPanel';
 import { knownScopes, resolveColors } from './scopes';
 import { PasswordDialog } from './components/PasswordDialog';
 import { isTerminal } from './components/StatusBadge';
@@ -74,6 +75,7 @@ export function App({ config }: { config: AppConfig }) {
   const [showAdmin, setShowAdmin] = useState(false);
   const [showAgents, setShowAgents] = useState(false);
   const [showInvite, setShowInvite] = useState(false);
+  const [showGraph, setShowGraph] = useState(false);
   const [savedColors, setSavedColors] = useState<Record<string, string>>({});
   const [scopeFilter, setScopeFilterState] = useState(() => localStorage.getItem(SCOPE_FILTER_KEY) ?? '');
   const setScopeFilter = useCallback((scope: string) => {
@@ -103,12 +105,13 @@ export function App({ config }: { config: AppConfig }) {
       else if (showAdmin) setShowAdmin(false);
       else if (showAgents) setShowAgents(false);
       else if (showInvite) setShowInvite(false);
+      else if (showGraph) setShowGraph(false);
       else if (showMenu) setShowMenu(false);
       else if (showCalendar) setShowCalendar(false);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [showPassword, showAdmin, showAgents, showInvite, showMenu, showCalendar]);
+  }, [showPassword, showAdmin, showAgents, showInvite, showGraph, showMenu, showCalendar]);
 
   // What agents connect to. From the configured origin rather than the page's, so
   // a local dev server does not hand out its own address.
@@ -198,6 +201,7 @@ export function App({ config }: { config: AppConfig }) {
     setShowAgents(false);
     setShowInvite(false);
     setShowAdmin(false);
+    setShowGraph(false);
   }, []);
 
   const selected = useMemo(
@@ -276,6 +280,18 @@ export function App({ config }: { config: AppConfig }) {
 
         <div className="topbar-right">
           <button
+            className={`ghost ${showGraph ? 'on' : ''}`}
+            onClick={() => {
+              setShowGraph(!showGraph);
+              setShowAgents(false);
+              setShowInvite(false);
+              setShowAdmin(false);
+            }}
+            title="회의에서 뽑은 고객사·일정·이슈·대응의 관계"
+          >
+            관계 그래프
+          </button>
+          <button
             className={`ghost ${showCalendar ? 'on' : ''}`}
             onClick={() => (showCalendar ? setShowCalendar(false) : openCalendar())}
             title="날짜로 찾아보기"
@@ -319,6 +335,7 @@ export function App({ config }: { config: AppConfig }) {
                       setShowAgents(!showAgents);
                       setShowAdmin(false);
                       setShowInvite(false);
+                      setShowGraph(false);
                       setShowMenu(false);
                     }}
                   >
@@ -332,6 +349,7 @@ export function App({ config }: { config: AppConfig }) {
                         setShowInvite(!showInvite);
                         setShowAgents(false);
                         setShowAdmin(false);
+                        setShowGraph(false);
                         setShowMenu(false);
                       }}
                     >
@@ -345,6 +363,7 @@ export function App({ config }: { config: AppConfig }) {
                         setShowAdmin(!showAdmin);
                         setShowAgents(false);
                         setShowInvite(false);
+                        setShowGraph(false);
                         setShowMenu(false);
                       }}
                     >
@@ -456,7 +475,16 @@ export function App({ config }: { config: AppConfig }) {
         />
 
         <section className="reader">
-          {showAgents ? (
+          {showGraph ? (
+            <GraphPanel
+              scopes={scopes}
+              onOpenMeeting={(meetingId) => {
+                setSelectedId(meetingId);
+                setShowGraph(false);
+              }}
+              onClose={() => setShowGraph(false)}
+            />
+          ) : showAgents ? (
             <AgentKeysPanel mcpUrl={mcpUrl} onClose={() => setShowAgents(false)} />
           ) : showInvite && session ? (
             <InvitePanel

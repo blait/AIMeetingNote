@@ -159,6 +159,53 @@ for key, client in of_type('AWS::Cognito::UserPoolClient').items():
               flows)
 
 print()
+# ------------------------------------------------------------- knowledge graph
+for key, table in of_type('AWS::DynamoDB::Table').items():
+    check(f'{key}: deletion protection on', table['Properties'].get('DeletionProtectionEnabled') is True)
+
+clusters = of_type('AWS::Neptune::DBCluster')
+check('one Neptune cluster', len(clusters) == 1, list(clusters))
+for key, c in clusters.items():
+    props = c['Properties']
+    check(f'{key}: IAM authentication on (no password)', props.get('IamAuthEnabled') is True)
+    check(f'{key}: storage encrypted', props.get('StorageEncrypted') is True)
+    check(f'{key}: deletion protection on', props.get('DeletionProtection') is True)
+    check(f'{key}: snapshot on removal', c.get('DeletionPolicy') == 'Snapshot', c.get('DeletionPolicy'))
+for key, i in of_type('AWS::Neptune::DBInstance').items():
+    check(f'{key}: not publicly accessible', i['Properties'].get('PubliclyAccessible') in (None, False))
+
+check('graph VPC has no internet gateway', not of_type('AWS::EC2::InternetGateway'))
+check('graph VPC has no NAT gateway', not of_type('AWS::EC2::NatGateway'))
+routes = of_type('AWS::EC2::Route')
+check('graph VPC has no routes out', not routes, list(routes))
+
+sgs = of_type('AWS::EC2::SecurityGroup')
+neptune_sg = next((k for k, v in sgs.items() if v['Properties'].get('GroupDescription', '').startswith('Neptune:')), None)
+graph_sg = next((k for k, v in sgs.items() if v['Properties'].get('GroupDescription', '').startswith('GraphFn:')), None)
+check('Neptune and GraphFn have their own security groups', bool(neptune_sg and graph_sg), list(sgs))
+for key, sg in sgs.items():
+    for rule in sg['Properties'].get('SecurityGroupIngress', []):
+        check(f'{key}: no ingress from an IP range', 'CidrIp' not in rule and 'CidrIpv6' not in rule, rule)
+ingress = of_type('AWS::EC2::SecurityGroupIngress')
+check('Neptune takes 8182 from GraphFn only',
+      len(ingress) == 1 and all(ref_of(r['Properties'].get('GroupId')) == neptune_sg
+                                and ref_of(r['Properties'].get('SourceSecurityGroupId')) == graph_sg
+                                and r['Properties'].get('FromPort') == 8182 == r['Properties'].get('ToPort')
+                                for r in ingress.values()), [r['Properties'] for r in ingress.values()])
+egress = of_type('AWS::EC2::SecurityGroupEgress')
+check('GraphFn may reach only Neptune on 8182',
+      all(ref_of(r['Properties'].get('GroupId')) == graph_sg
+          and ref_of(r['Properties'].get('DestinationSecurityGroupId')) == neptune_sg
+          and r['Properties'].get('FromPort') == 8182 for r in egress.values()) and len(egress) == 1,
+      [r['Properties'] for r in egress.values()])
+for key, sg in sgs.items():
+    if key in (neptune_sg, graph_sg):
+        out = sg['Properties'].get('SecurityGroupEgress', [])
+        check(f'{key}: no allow-all egress', all(r.get('CidrIp') != '0.0.0.0/0' or r.get('IpProtocol') == 'icmp' and r.get('FromPort') == 252 for r in out), out)
+
+in_vpc = [k for k, v in of_type('AWS::Lambda::Function').items() if v['Properties'].get('VpcConfig')]
+check('only GraphFn runs inside the graph VPC', len(in_vpc) == 1 and in_vpc[0].startswith('GraphFn'), in_vpc)
+
 if failures:
     print(f'{len(failures)} check(s) FAILED:', ', '.join(failures))
     sys.exit(1)
