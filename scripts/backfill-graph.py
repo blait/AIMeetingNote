@@ -6,7 +6,7 @@ right after their note is written.
 
 Oldest first, so names already in a team's graph can be offered as hints to the
 meetings after them. A few at a time, so the model is not throttled. Each meeting
-is one model call (about $0.10-0.20 with Claude Opus 5.5, 1-3 minutes).
+is one model call: $0.25 median, $0.66 at most, 1-3 minutes (75 meetings, 2026-12, Claude Opus 5.5).
 
     .venv/bin/python scripts/backfill-graph.py --dry-run
     .venv/bin/python scripts/backfill-graph.py [--all] [--parallel 3] [MEETING_ID ...]

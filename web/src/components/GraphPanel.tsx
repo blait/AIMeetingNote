@@ -42,6 +42,17 @@ const RELATION_LABEL: Record<string, string> = {
 const KIND_LABEL: Record<string, string> = { program: '대응', decision: '결정', commitment: '약속' };
 const STATUS_LABEL: Record<string, string> = { open: '진행 중', done: '완료', unknown: '상태 모름' };
 
+/**
+ * Above this many things on screen nobody can read the drawing, however it is laid
+ * out. The overview then keeps the best-connected ones, and a click or a search
+ * redraws just that thing and its neighbours.
+ */
+const OVERVIEW_MAX = 150;
+/** At most this many search hits are drawn with their neighbours. */
+const SEARCH_MAX = 20;
+
+type Mode = { kind: 'all' } | { kind: 'top'; total: number } | { kind: 'around'; name: string } | { kind: 'search'; hits: number };
+
 const PERIODS = [
   { days: 30, label: '최근 30일' },
   { days: 90, label: '최근 90일' },
@@ -105,6 +116,8 @@ export function GraphPanel({ scopes, onOpenMeeting, onClose }: Props) {
   const [view, setView] = useState({ x: 0, y: 0, k: 1 });
   const drag = useRef<{ x: number; y: number; vx: number; vy: number } | undefined>(undefined);
   const svgRef = useRef<SVGSVGElement>(null);
+  /** The frame size the current view was computed for. */
+  const sized = useRef<{ width: number; height: number } | undefined>(undefined);
 
   useEffect(() => {
     let live = true;
@@ -120,17 +133,54 @@ export function GraphPanel({ scopes, onOpenMeeting, onClose }: Props) {
     };
   }, [scope, days]);
 
-  const visible = useMemo(() => {
+  const needle = query.trim().toLowerCase();
+  const matches = (n: GraphNode) => !!needle && [n.name, ...n.aliases].some((x) => x.toLowerCase().includes(needle));
+
+  const filtered = useMemo(() => {
     if (!data) return { nodes: [] as GraphNode[], edges: [] as GraphEdge[] };
-    const edges = data.edges.filter((e) => showUnconfirmed || e.confirmed);
-    const linked = new Set(edges.flatMap((e) => [e.source, e.target]));
-    // A node with no connection left on screen says nothing; hide it with them.
-    const nodes = data.nodes.filter((n) => !hidden.has(n.type) && (linked.has(n.id) || data.edges.length === 0));
-    const ids = new Set(nodes.map((n) => n.id));
-    return { nodes, edges: edges.filter((e) => ids.has(e.source) && ids.has(e.target)) };
+    const typed = new Set(data.nodes.filter((n) => !hidden.has(n.type)).map((n) => n.id));
+    const edges = data.edges.filter((e) => (showUnconfirmed || e.confirmed) && typed.has(e.source) && typed.has(e.target));
+    return withEdges(data.nodes.filter((n) => typed.has(n.id)), edges, data.edges.length === 0);
   }, [data, hidden, showUnconfirmed]);
 
-  const laid = useMemo(() => layout(visible.nodes, visible.edges), [visible]);
+  const big = filtered.nodes.length > OVERVIEW_MAX;
+
+  // What is drawn: everything when it is readable; otherwise one neighbourhood, the
+  // search hits with theirs, or the best-connected part.
+  const { shown, mode } = useMemo((): { shown: typeof filtered; mode: Mode } => {
+    if (!big) return { shown: filtered, mode: { kind: 'all' } };
+    const around = (ids: Set<string>) => {
+      const keep = new Set(ids);
+      for (const e of filtered.edges) {
+        if (ids.has(e.source)) keep.add(e.target);
+        if (ids.has(e.target)) keep.add(e.source);
+      }
+      const nodes = filtered.nodes.filter((n) => keep.has(n.id));
+      return { nodes, edges: filtered.edges.filter((e) => keep.has(e.source) && keep.has(e.target)) };
+    };
+    const picked = selected && filtered.nodes.find((n) => n.id === selected);
+    if (picked) return { shown: around(new Set([picked.id])), mode: { kind: 'around', name: picked.name } };
+    if (needle) {
+      const hits = filtered.nodes.filter(matches);
+      return { shown: around(new Set(hits.slice(0, SEARCH_MAX).map((n) => n.id))), mode: { kind: 'search', hits: hits.length } };
+    }
+    const degree = new Map<string, number>();
+    for (const e of filtered.edges) {
+      degree.set(e.source, (degree.get(e.source) ?? 0) + 1);
+      degree.set(e.target, (degree.get(e.target) ?? 0) + 1);
+    }
+    const top = [...filtered.nodes]
+      .sort((a, b) => (degree.get(b.id) ?? 0) - (degree.get(a.id) ?? 0) || b.meetings.length - a.meetings.length)
+      .slice(0, OVERVIEW_MAX);
+    const ids = new Set(top.map((n) => n.id));
+    return {
+      shown: withEdges(top, filtered.edges.filter((e) => ids.has(e.source) && ids.has(e.target)), false),
+      mode: { kind: 'top', total: filtered.nodes.length },
+    };
+    // `matches` reads `needle`, which is listed.
+  }, [filtered, big, selected, needle]);
+
+  const laid = useMemo(() => layout(shown.nodes, shown.edges), [shown]);
   const meetingOf = useMemo(() => new Map((data?.meetings ?? []).map((m) => [m.meetingId, m])), [data]);
 
   // Fit the drawing to the frame whenever the data changes.
@@ -141,6 +191,7 @@ export function GraphPanel({ scopes, onOpenMeeting, onClose }: Props) {
     const ys = laid.nodes.flatMap((n) => [n.y! - n.h / 2, n.y! + n.h / 2]);
     const [minX, maxX, minY, maxY] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
     const { width, height } = svg.getBoundingClientRect();
+    sized.current = { width, height };
     // Never below a readable size: a big graph is panned, not shrunk to specks.
     const k = Math.min(1.4, Math.max(0.6, Math.min(width / (maxX - minX + 80), height / (maxY - minY + 80))));
     setView({ k, x: width / 2 - ((minX + maxX) / 2) * k, y: height / 2 - ((minY + maxY) / 2) * k });
@@ -152,21 +203,22 @@ export function GraphPanel({ scopes, onOpenMeeting, onClose }: Props) {
   useEffect(() => {
     const svg = svgRef.current;
     if (!svg) return;
-    let last = svg.getBoundingClientRect();
     const observer = new ResizeObserver(() => {
       const now = svg.getBoundingClientRect();
+      const last = sized.current ?? now;
+      // Compared with the size the view was made for, not the last size seen: a
+      // click that both redraws and opens the side pane fits to the new size first.
       const dx = (now.width - last.width) / 2;
       const dy = (now.height - last.height) / 2;
-      last = now;
+      sized.current = { width: now.width, height: now.height };
       if (dx || dy) setView((v) => ({ ...v, x: v.x + dx, y: v.y + dy }));
     });
     observer.observe(svg);
     return () => observer.disconnect();
   }, [hasDrawing]);
 
-  const needle = query.trim().toLowerCase();
-  const matches = (n: GraphNode) => needle && [n.name, ...n.aliases].some((x) => x.toLowerCase().includes(needle));
-  const focus = selected ? new Set([selected, ...laid.edges.filter((e) => idOf(e.source) === selected || idOf(e.target) === selected).flatMap((e) => [idOf(e.source), idOf(e.target)])]) : undefined;
+  // In a drawing of one neighbourhood everything is near; dimming is for the full view.
+  const focus = selected && mode.kind === 'all' ? new Set([selected, ...laid.edges.filter((e) => idOf(e.source) === selected || idOf(e.target) === selected).flatMap((e) => [idOf(e.source), idOf(e.target)])]) : undefined;
   const sel = selected ? data?.nodes.find((n) => n.id === selected) : undefined;
   const selEdges = selected ? (data?.edges ?? []).filter((e) => e.source === selected || e.target === selected) : [];
 
@@ -227,6 +279,10 @@ export function GraphPanel({ scopes, onOpenMeeting, onClose }: Props) {
         <div className="graph-canvas">
           {loading ? (
             <div className="empty">불러오는 중…</div>
+          ) : laid.nodes.length === 0 && mode.kind === 'search' ? (
+            <div className="empty">
+              <p>‘{query.trim()}’에 맞는 대상이 없습니다.</p>
+            </div>
           ) : laid.nodes.length === 0 ? (
             <div className="empty">
               <p>그래프에 반영된 회의가 없습니다.</p>
@@ -306,6 +362,20 @@ export function GraphPanel({ scopes, onOpenMeeting, onClose }: Props) {
           )}
           {data && (
             <div className="graph-foot muted small">
+              {mode.kind === 'top' && (
+                <div className="graph-scope-note">
+                  대상 {mode.total}개 중 연결이 많은 {laid.nodes.length}개만 그렸습니다. 이름을 찾거나 대상을 누르면 그 주변이 모두 보입니다.
+                </div>
+              )}
+              {mode.kind === 'around' && (
+                <div className="graph-scope-note">
+                  ‘{mode.name}’과 바로 연결된 대상만 그렸습니다.{' '}
+                  <button className="linklike" onClick={() => setSelected(undefined)}>전체 보기</button>
+                </div>
+              )}
+              {mode.kind === 'search' && mode.hits > SEARCH_MAX && (
+                <div className="graph-scope-note">맞는 대상 {mode.hits}개 중 {SEARCH_MAX}개와 그 주변만 그렸습니다. 더 좁혀 찾아 보세요.</div>
+              )}
               회의 {data.meetings.length}건 · 대상 {laid.nodes.length} · 연결 {laid.edges.length}
               {data.pending > 0 && ` · 반영 대기 ${data.pending}건`} · 휠로 확대, 끌어서 이동
             </div>
@@ -362,6 +432,12 @@ export function GraphPanel({ scopes, onOpenMeeting, onClose }: Props) {
       </div>
     </div>
   );
+}
+
+/** Nodes with at least one of `edges` — a lone box says nothing — unless there are no edges at all. */
+function withEdges(nodes: GraphNode[], edges: GraphEdge[], keepLone: boolean) {
+  const linked = new Set(edges.flatMap((e) => [e.source, e.target]));
+  return { nodes: keepLone ? nodes : nodes.filter((n) => linked.has(n.id)), edges };
 }
 
 function idOf(end: string | number | LaidNode | undefined): string {
