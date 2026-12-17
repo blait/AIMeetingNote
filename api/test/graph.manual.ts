@@ -8,6 +8,7 @@ import { checkAgainstOntology, ontologyTurtle, shapesTurtle } from '../src/graph
 import type { ExtractedAssertion, ExtractedEntity } from '../src/graph/ontology';
 import { buildMeetingGraph, locateQuote, parseExtraction } from '../src/graph/extract';
 import { entityIri, meetingGraphIri } from '../src/graph/rdf';
+import { N_TRIPLE } from '../src/handlers/graph';
 
 let failed = 0;
 const check = (name: string, ok: boolean, detail?: unknown) => {
@@ -68,6 +69,31 @@ const plain = g.triples.filter((t) => t.includes('<urn:mn:ont:blocks>') && !t.in
 check('only confirmed relations become plain triples', plain.length === 1 && !g.triples.some((t) => t.includes('<urn:mn:ont:addresses>') && !t.includes('predicate')), plain);
 check('every line is an N-Triples statement', g.triples.every((t) => t.startsWith('<') && t.endsWith(' .')));
 check('the commitment keeps its status', g.triples.some((t) => t.includes('<urn:mn:ont:status>') && t.includes('"open"')));
+
+// --- what the graph function will accept
+const awkward = buildMeetingGraph({ meetingId: '01KTESTMEET1NG0000000000AB', title: '따옴표 "와" 역슬래시 \\ 줄\n바꿈', startUtc: '2026-09-15T00:00:00Z' },
+  parseExtraction(JSON.stringify({
+    entities: [
+      { key: 'a', type: 'Account', name: 'A "} } ; DROP ALL ; #', detail: '탭\t과 {중괄호}' },
+      { key: 'w', type: 'Workload', name: '오딘\\큐 <x>', aliases: ['Odin\nQ'] },
+    ],
+    assertions: [{ subject: 'a', relation: 'operates', object: 'w', quote: 'A "} } ; DROP ALL ; # 가 오딘\\큐 <x> 운영', basis: 'stated' }],
+  }))!, [{ speaker: 'spk_0', startSec: 3, text: 'A "} } ; DROP ALL ; # 가 오딘\\큐 <x> 운영' }]);
+check('awkward names still serialize to lines the store accepts',
+  awkward.triples.length > 10 && awkward.triples.every((t) => N_TRIPLE.test(t)), awkward.triples.filter((t) => !N_TRIPLE.test(t)));
+check('every fixture line is accepted', g.triples.every((t) => N_TRIPLE.test(t)));
+check('no line is written twice', new Set(awkward.triples).size === awkward.triples.length && new Set(g.triples).size === g.triples.length);
+const attacks = [
+  '<urn:a> <urn:b> <urn:c> . } } ; DROP ALL ; INSERT DATA { GRAPH <urn:x> { <urn:a> <urn:b> <urn:c> .',
+  '<urn:a> <urn:b> "x" .\nDROP ALL',
+  '<urn:a> <urn:b> "x" . } } ; DROP ALL ; INSERT DATA { GRAPH <urn:g> { <urn:a> <urn:b> "y" .',
+  '<urn:a> <urn:b> "x\\\\" . } } ; DROP ALL ; INSERT DATA { GRAPH <urn:g> { <urn:a> <urn:b> "y" .',
+  '<urn:a> <urn:b> "unterminated .',
+  '<urn:a b> <urn:b> <urn:c> .',
+  '<urn:a> <urn:b> _:blank .',
+];
+check('an escaped quote stays inside its literal', N_TRIPLE.test('<urn:a> <urn:b> "x\\" . } } DROP ALL #" .'));
+check('a line that tries to end the INSERT is refused', attacks.every((t) => !N_TRIPLE.test(t)), attacks.filter((t) => N_TRIPLE.test(t)));
 
 // --- identity
 check('Latin case folds: M8I = m8i', entityIri('Resource', 'M8I') === entityIri('Resource', 'm8i'));

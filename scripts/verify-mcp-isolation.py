@@ -21,7 +21,6 @@ import hashlib
 import json
 import os
 import secrets
-import subprocess
 import sys
 import time
 import urllib.error
@@ -35,11 +34,12 @@ REGION = os.environ.get("AWS_REGION", "us-east-1")
 CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 
 
+_outputs = {o["OutputKey"]: o["OutputValue"] for o in boto3.client("cloudformation", region_name=REGION)
+            .describe_stacks(StackName=STACK)["Stacks"][0]["Outputs"]}
+
+
 def output(key: str) -> str:
-    return subprocess.check_output(
-        ["aws", "cloudformation", "describe-stacks", "--stack-name", STACK, "--region", REGION,
-         "--query", f"Stacks[0].Outputs[?OutputKey=='{key}'].OutputValue", "--output", "text"],
-        text=True).strip()
+    return _outputs[key]
 
 
 def ulid() -> str:
@@ -252,7 +252,8 @@ def main() -> int:
     check("browser Origin: 403", status == 403, str(status))
     status, _, data = rpc(key_a, "tools/list")
     names = sorted(t["name"] for t in (data.get("result") or {}).get("tools", []))
-    check("tools/list", names == ["get_meeting_note", "get_meeting_transcript", "list_meetings", "search_meetings"],
+    check("tools/list", names == ["get_meeting_note", "get_meeting_transcript", "graph_connections", "list_meetings",
+                                  "search_graph", "search_meetings"],
           ",".join(names))
 
     # -- what A sees

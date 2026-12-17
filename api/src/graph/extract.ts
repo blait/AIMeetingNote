@@ -304,7 +304,8 @@ export function buildMeetingGraph(
   });
 
   return {
-    triples: out,
+    // A store keeps each triple once; so does the count.
+    triples: [...new Set(out)],
     counts: {
       entities: seen.size,
       assertions: checked.assertions.length,

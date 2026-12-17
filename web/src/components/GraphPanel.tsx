@@ -146,6 +146,24 @@ export function GraphPanel({ scopes, onOpenMeeting, onClose }: Props) {
     setView({ k, x: width / 2 - ((minX + maxX) / 2) * k, y: height / 2 - ((minY + maxY) / 2) * k });
   }, [laid]);
 
+  // Keep the middle of the drawing in the middle when the frame changes size — the
+  // side pane opening narrows it, and without this the right edge slides out of view.
+  const hasDrawing = !loading && laid.nodes.length > 0;
+  useEffect(() => {
+    const svg = svgRef.current;
+    if (!svg) return;
+    let last = svg.getBoundingClientRect();
+    const observer = new ResizeObserver(() => {
+      const now = svg.getBoundingClientRect();
+      const dx = (now.width - last.width) / 2;
+      const dy = (now.height - last.height) / 2;
+      last = now;
+      if (dx || dy) setView((v) => ({ ...v, x: v.x + dx, y: v.y + dy }));
+    });
+    observer.observe(svg);
+    return () => observer.disconnect();
+  }, [hasDrawing]);
+
   const needle = query.trim().toLowerCase();
   const matches = (n: GraphNode) => needle && [n.name, ...n.aliases].some((x) => x.toLowerCase().includes(needle));
   const focus = selected ? new Set([selected, ...laid.edges.filter((e) => idOf(e.source) === selected || idOf(e.target) === selected).flatMap((e) => [idOf(e.source), idOf(e.target)])]) : undefined;

@@ -25,6 +25,11 @@ export const handler = async (event: { meetingId: string }): Promise<void> => {
     console.log(`Skipping ${event.meetingId}: ${meeting ? meeting.status : 'missing'}`);
     return;
   }
+  // A partial record (no id, no team) is readable by no one; its graph could never be shown.
+  if (!meeting.meetingId || !meeting.teamId) {
+    console.log(`Skipping ${event.meetingId}: no team`);
+    return;
+  }
   const turnsKey = meeting.reconciledKey ?? meeting.dialogueKey;
   if (!turnsKey) {
     console.log(`Skipping ${event.meetingId}: no transcript`);
@@ -68,12 +73,19 @@ export const handler = async (event: { meetingId: string }): Promise<void> => {
 
     const graph = buildMeetingGraph(ctx, parsed, turns);
     await invokeGraph({ op: 'put', meetingId: meeting.meetingId, triples: graph.triples });
-    await updateMeeting(meeting.meetingId, {
+    const stillThere = await updateMeeting(meeting.meetingId, {
       graphStatus: 'DONE',
       graphError: undefined,
       graphExtractedAt: new Date().toISOString(),
       graphCounts: graph.counts,
     });
+    if (!stillThere) {
+      // Deleted while the model was working. The delete could not drop a graph
+      // that was not written yet, so this run does.
+      await invokeGraph({ op: 'drop', meetingId: meeting.meetingId });
+      console.log(`Meeting ${meeting.meetingId} was deleted during extraction; its graph is dropped`);
+      return;
+    }
     console.log(`Graph for ${meeting.meetingId}: ${JSON.stringify(graph.counts)}`);
     for (const r of graph.rejected.slice(0, 20)) console.log(`Rejected: ${r.reason}`);
   } catch (err) {

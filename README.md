@@ -40,12 +40,24 @@
 - 매 요청마다 계정 상태와 팀을 Cognito에서 다시 읽는다. 계정을 비활성화·삭제하거나 팀에서 빼면
   다음 요청부터 바로 반영된다(로그인 토큰이 남아 있어도).
 
+**관계 그래프**
+- 회의마다 무엇이 무엇과 어떻게 얽혀 있는지(고객사 · 워크로드 · 마일스톤 · 이슈 · AWS 리소스 ·
+  대응·결정·약속 · 사람, 그리고 막음 · 영향 · 대응 · 정함 · 담당 같은 관계)를 뽑아 회의를 가로지르는
+  그래프로 잇는다. 같은 이름은 회의가 달라도 한 점이다.
+- 상단 「관계 그래프」 탭. 공유 범위·기간·종류로 좁히고 이름으로 찾는다. 점을 누르면 연결마다
+  근거 — 어느 회의, 몇 분, 원문 한 줄 — 가 나오고 누르면 그 회의로 간다.
+- 연결은 두 단계로 표시한다. **실선**은 회의에서 직접 말했고 그 문장이 전사문에서 확인된 것,
+  **점선**은 AI가 추론했거나 원문을 찾지 못한 것이다. 점선은 사실처럼 쓰지 않는다.
+- 볼 수 있는 범위는 목록과 같다. 내 팀과 "나만 보기" 회의의 그래프만 보이고, 같은 이름의 대상이라도
+  다른 팀 회의에서 나온 근거는 오지 않는다.
+
 **AI 에이전트 연결 (MCP)**
 - Claude Code·Cursor·Claude Desktop 같은 AI 에이전트가 **내가 볼 수 있는** 미팅노트와 전사문을
   조회한다. 읽기 전용.
 - 웹에서 연결 키를 발급받아 에이전트 설정에 붙여 넣으면 끝. 키 유효기간은 30/90/365일.
-- 도구 4개: `list_meetings`(최신순 목록), `search_meetings`(제목·노트 검색), `get_meeting_note`,
-  `get_meeting_transcript`(화자별 전사문, 길면 나눠서).
+- 도구 6개: `list_meetings`(최신순 목록), `search_meetings`(제목·노트 검색), `get_meeting_note`,
+  `get_meeting_transcript`(화자별 전사문, 길면 나눠서), `search_graph`(관계 그래프에서 대상 찾기),
+  `graph_connections`(한 대상의 모든 연결과 근거).
 - 키를 폐기하거나, 팀에서 빠지거나, 비밀번호를 바꾸면 에이전트는 다음 요청부터 바로 볼 수 없다.
 
 **처리 상태**
@@ -184,6 +196,12 @@ Cognito Hosted UI (로그인 — AWS 관리 도메인)
           │ S3 → EventBridge (qwen-transcripts/*.turns.json, 실패 시 *.failed 도착)
           ▼
    SummarizeFn ── Opus 5.5 가 NVIDIA 전사문을 Transcribe 와 대조해 보정 + 노트 → DONE
+          │ 비동기 호출
+          ▼
+   ExtractGraphFn ── Opus 5.5 가 대상·관계·근거 추출 → 온톨로지·원문 대조 → GraphFn(put)
+
+   GraphFn (VPC, 외부 경로 없음) ──SPARQL 8182, IAM──> Neptune (RDF, 회의마다 named graph)
+      ▲ ApiFn(GET /api/graph) · MCP 서버가 "읽을 수 있는 회의 ID 목록"을 넘겨 호출
 
    ReaperFn (10분 주기) ── 중간에 멈춘 미팅 보정
 ```
@@ -206,6 +224,18 @@ origin 요청에 직접 서명하면서 뷰어의 `Authorization` 헤더를 덮�
 설정할 수 있는 에이전트로는 불가능하다. Web Function 원본에서는 CloudFront가 본문을
 `UNSIGNED-PAYLOAD`로 대신 서명하고 뷰어의 `Authorization` 헤더를 그대로 넘긴다. 엔드포인트는
 `IamAuth`이고 리소스 정책이 이 배포만 허용하므로 Function URL과 같은 수준으로 잠겨 있다.
+
+**그래프는 RDF, 회의 하나가 named graph 하나.** 권한이 회의 단위라서 저장 단위도 회의다. 읽을 때
+API와 MCP 서버가 목록과 같은 규칙으로 읽을 수 있는 회의를 먼저 고르고, 그 ID만 GraphFn에 넘긴다.
+GraphFn은 `VALUES ?g`로 그 그래프들만 묻는다 — 쿼리 안에 팀 조건을 넣지 않으므로 조건을 빠뜨려
+새는 경로가 없다. 사용자나 에이전트가 SPARQL을 직접 쓰는 길은 없다. 관계 하나하나는 근거 문장·
+발언 시각·추론 여부를 단 Assertion 노드이고, 직접 말했고 원문에서 확인된 것만 평범한 트리플로도
+쓴다. 어휘(클래스 7개, 관계 10개)와 SHACL 모양은 `api/src/graph/ontology.ts` 한 곳에서 나온다.
+
+**Neptune은 나갈 길이 없는 VPC 안에 있다.** 서브넷은 isolated, NAT·IGW·라우트가 없다. Neptune
+보안그룹은 GraphFn 보안그룹에서 오는 8182만 받고, GraphFn은 Neptune 8182로만 나간다. IAM 인증이라
+비밀번호도 없다. VPC 안에서 도는 함수는 GraphFn 하나뿐이다(나머지가 VPC 밖에 있어야 Bedrock·
+Cognito를 NAT 없이 쓴다).
 
 **Step Functions 대신 EventBridge.** Step Functions에는 Transcribe용 `.sync` 통합이 없어서 결국
 폴링 루프를 손으로 짜게 된다. `Transcribe Job State Change`가 네이티브 완료 신호이고 실패 시
@@ -230,12 +260,14 @@ JSON이 수백 KB로 DynamoDB 400KB 항목 한계를 넘는다.
 | CloudFront | PriceClass 200(서울 포함), OAC 3개(S3, API, MCP), `errorResponses` 없음 |
 | DynamoDB | 단일 테이블, on-demand, PK `pk` / SK `sk`, GSI1(팀·시각), TTL, PITR 35일 |
 | Cognito | 사용자 풀(자체가입 차단), Hosted UI(CLASSIC), 팀 = `team-*` 그룹, 관리자 = `admins` |
-| Lambda | 6개 · Node 22 · ARM64 · 로그 보존 14일 |
+| Lambda | 8개 · Node 22 · ARM64 · 로그 보존 14일 |
 | Lambda Web Function | MCP 서버 1개 · nodejs24.x · 초당 100요청 상한 · 실행 환경 최대 2개 |
 | Transcribe | batch, `ko-KR`, `ShowSpeakerLabels`, 최대 10명 |
 | Bedrock | `global.anthropic.claude-opus-5-5` (Converse API). 보정은 effort `low`, 노트는 `high` |
 | GPU 서버 | g5.xlarge (A10G 22GB) 1대 상주, NVIDIA Nemotron 3.5 ASR + Nemotron 3 Diarization (NeMo) |
 | EventBridge | 규칙 4개(업로드, Transcribe 완료, GPU 전사문·실패 표식 도착, 리퍼 10분) |
+| Neptune | Database 1.5.0.1, db.t4g.medium 1대, IAM 인증, 저장 암호화, 삭제 보호, 백업 7일 |
+| VPC | 그래프 전용. isolated 서브넷 2개(AZ 2개), NAT·IGW 없음 |
 
 | 함수 | 메모리 | 타임아웃 | 역할 |
 |---|---|---|---|
@@ -245,6 +277,8 @@ JSON이 수백 KB로 DynamoDB 400KB 항목 한계를 넘는다.
 | `RefineFn` | 256MB | 60s | GPU 서버에 SSM 명령 전달만 |
 | `SummarizeFn` | 512MB | 900s | Opus 5.5 보정 + 노트 생성 |
 | `ReaperFn` | 512MB | 300s | 멈춘 미팅 복구 |
+| `ExtractGraphFn` | 512MB | 900s | 관계 추출, 검증, 그래프 기록 (재시도 없음 — 실패는 `graphStatus: FAILED`) |
+| `GraphFn` | 512MB | 60s | Neptune에 닿는 유일한 함수. 쓰기·지우기·읽을 회의만 묶어 읽기 |
 
 ### 비용 (59분 회의 1건)
 
@@ -263,6 +297,11 @@ $24다. 쓸 때만 켜는 것을 권한다:
 aws ec2 stop-instances  --instance-ids <id> --region us-east-1
 aws ec2 start-instances --instance-ids <id> --region us-east-1
 ```
+
+**Neptune도 고정비다.** db.t4g.medium $0.093/시간 × 730시간 ≈ 월 $68, 여기에 저장 GB당 월 $0.10과
+I/O 요청 100만 건당 $0.20이 붙는다(us-east-1 표시 가격). 회의 4건을 넣었을 때 트리플이 1,190개였으니
+회의 수백 건까지는 저장·I/O 비용이 인스턴스 비용에 비해 무시할 만하다(추정).
+쓰지 않는 동안 줄이려면 `aws neptune stop-db-cluster`로 멈출 수 있지만 7일 뒤 자동으로 다시 켜진다.
 
 정지해도 설치와 모델 캐시는 EBS에 남는다. 서버가 꺼져 있으면 `RefineFn`이 자동으로 Transcribe
 전사문만으로 노트를 만들므로 회의를 잃지 않는다. GPU를 제외한 나머지는 전부 scale-to-zero다.
@@ -393,6 +432,21 @@ COGNITO_ID_TOKEN=<admin token> MEETING_ID=<id> \
 .venv/bin/python scripts/verify-mcp-isolation.py   # MCP 격리 32항목 (임시 계정·팀·합성 회의)
 .venv/bin/python scripts/verify-recording-dedupe.py # 녹음 1건 = 회의 1건 (임시 계정, 오디오 업로드 없음)
 .venv/bin/python scripts/verify-invite-and-preferences.py # 팀 생성·초대 범위·색상 저장 (임시 계정·팀)
+.venv/bin/python scripts/verify-graph-isolation.py  # 관계 그래프 격리 (임시 계정·팀, 합성 그래프)
+npx esbuild api/test/graph.manual.ts --bundle --platform=node --format=cjs \
+  --outfile=api/test/.graph-test.cjs && node api/test/.graph-test.cjs  # 추출 검증 단계 단위 검사
+```
+
+`verify-graph-isolation.py`는 모든 합성 회의에 같은 이름의 대상을 하나씩 넣는다. 그래프에서는 한
+점이 되므로, 그 점에 붙어 오는 근거가 읽을 수 있는 회의 것뿐인지가 핵심이다. 웹 API와 MCP 도구
+양쪽에서 남의 팀·위조한 "나만 보기" 그룹·추출 표시가 없는 회의의 사실이 오지 않는지, 공유를 걸고
+풀거나 팀에서 빠지면 다음 호출에 바로 반영되는지, 회의를 지우면 그래프도 지워지는지 본다.
+
+기존 회의를 그래프에 넣을 때(또는 추출이 실패한 회의를 다시 할 때):
+
+```bash
+.venv/bin/python scripts/backfill-graph.py --dry-run   # 대상만 보기
+.venv/bin/python scripts/backfill-graph.py             # 오래된 회의부터 3개씩
 ```
 
 `verify-mcp-isolation.py`는 키 발급부터 에이전트 호출까지 실제 경로로 확인한다: 남의 회의·위조한
@@ -413,6 +467,7 @@ COGNITO_ID_TOKEN=<admin token> MEETING_ID=<id> \
 | 노트 | S3 `notes/<meetingId>/note.md` |
 | 메타데이터·상태 | DynamoDB (본문 없음, 키와 500자 프리뷰만) |
 | AI 에이전트 연결 키 | DynamoDB — SHA-256 해시만. 평문은 발급 응답에 한 번만 |
+| 관계 그래프 | Neptune — 회의마다 named graph `urn:mn:graph:meeting:<meetingId>`. 회의를 지우면 함께 지운다 |
 | 업로드 전 녹음 | 브라우저 IndexedDB (업로드 확인 후 삭제) |
 
 버킷은 퍼블릭 차단이고 presigned GET도 쓰지 않는다. 모든 읽기가 API Lambda를 거치며 거기서 팀
@@ -440,6 +495,11 @@ COGNITO_ID_TOKEN=<admin token> MEETING_ID=<id> \
   사용자의 에이전트(와 그 모델 제공자)에게 전달된다. 회사 정책상 외부 모델에 보내면 안 되는
   회의라면 키를 발급하지 않는다. 문제가 생기면 엔드포인트의 `RateLimit`을 0으로 바꿔 전체를
   즉시 막을 수 있다.
+- **관계 그래프는 노트를 만들 때 한 번 뽑는다.** 노트를 손으로 고치거나 화자 이름을 바꿔도 그래프는
+  그대로다. 「노트 재생성」을 하면 다시 뽑는다. 추출은 모델이 하므로 빠뜨리거나 잘못 이을 수 있다 —
+  그래서 연결마다 원문을 달고, 원문이 확인되지 않거나 추론한 연결은 점선으로 구분한다.
+- **이름이 다르면 다른 대상이다.** 「오딘」과 「Odin」은 모델이 별칭으로 묶어 줄 때만 한 점이 된다.
+  대소문자(M8I/m8i)만 자동으로 접는다.
 - **관리자는 팀 배정을 바꿀 수 있으므로 사실상 모든 팀 노트를 볼 수 있다.** 다만 "나만 보기"
   노트는 관리자도 볼 수 없다(검증 완료).
 

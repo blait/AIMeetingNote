@@ -104,6 +104,14 @@ export async function converseDetailed(
     }
   }
 
+  // One line per call, so the cost of a note or a graph can be read off the logs.
+  // Output tokens include thinking, which is billed as output.
+  const u = res.usage;
+  console.log(
+    `Bedrock usage: model=${MODEL_ID} effort=${options.effort ?? DEFAULT_EFFORT} in=${u?.inputTokens ?? '?'} ` +
+      `out=${u?.outputTokens ?? '?'} ms=${res.metrics?.latencyMs ?? '?'} stop=${res.stopReason ?? '?'}`,
+  );
+
   const text = res.output?.message?.content?.map((c) => c.text ?? '').join('') ?? '';
   if (!text.trim()) {
     throw new Error(`Bedrock returned no text (stopReason=${res.stopReason ?? 'unknown'})`);

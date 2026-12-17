@@ -17,6 +17,16 @@ import type { SparqlBinding } from '../graph/neptune';
 const SHAPES_GRAPH = `${NS.graph}shapes`;
 /** Generous for one meeting; refusing beats silently writing a runaway extraction. */
 const MAX_TRIPLES = 20_000;
+
+/**
+ * Exactly one N-Triples statement on one line, in the forms rdf.ts writes: IRIs
+ * without the characters `iri()` refuses, literals whose only escapes are the ones
+ * `str()` makes. Anything else is refused before it reaches the update, so a line
+ * cannot close the INSERT and start a statement of its own whoever sends it.
+ */
+const IRI_RE = String.raw`<[^\s<>"{}|^\x60\\]+>`;
+const LITERAL_RE = String.raw`"(?:[^"\\\n\r]|\\[\\"nrt])*"(?:@[a-z]+(?:-[a-z0-9]+)*|\^\^` + IRI_RE + ')?';
+export const N_TRIPLE = new RegExp(`^${IRI_RE} ${IRI_RE} (?:${IRI_RE}|${LITERAL_RE}) \\.$`);
 const MAX_GRAPHS_PER_READ = 2_000;
 
 export type GraphEvent =
@@ -183,7 +193,7 @@ export const handler = async (event: GraphEvent): Promise<unknown> => {
       const g = meetingGraphIri(event.meetingId);
       if (event.triples.length > MAX_TRIPLES) throw new Error(`Too many triples: ${event.triples.length}`);
       for (const t of event.triples) {
-        if (!t.startsWith('<') || !t.endsWith(' .')) throw new Error(`Not an N-Triples line: ${t.slice(0, 80)}`);
+        if (!N_TRIPLE.test(t)) throw new Error(`Not an N-Triples line: ${t.slice(0, 80)}`);
       }
       // Replace, not merge: a re-extraction must not leave the previous run's facts.
       await update(`DROP SILENT GRAPH <${g}> ;\nINSERT DATA { GRAPH <${g}> {\n${event.triples.join('\n')}\n} }`);

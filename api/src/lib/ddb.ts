@@ -182,13 +182,17 @@ export async function deleteMeeting(meetingId: string): Promise<void> {
  * Passing `undefined` for a field REMOVEs it. Filtering those out instead would
  * leave stale values behind — a note that succeeded on retry would keep showing
  * the previous attempt's `failureReason`.
+ *
+ * Only an existing meeting is updated. A pipeline step that finishes after the
+ * meeting was deleted would otherwise bring it back as a partial record with no
+ * team — invisible in every list, but still in the table. Returns false then.
  */
 export async function updateMeeting(
   meetingId: string,
   patch: Partial<MeetingItem>,
-): Promise<void> {
+): Promise<boolean> {
   const entries = Object.entries(patch);
-  if (entries.length === 0) return;
+  if (entries.length === 0) return true;
 
   const names: Record<string, string> = {};
   const values: Record<string, unknown> = {};
@@ -215,15 +219,23 @@ export async function updateMeeting(
     .filter(Boolean)
     .join(' ');
 
-  await doc.send(
-    new UpdateCommand({
-      TableName: TABLE,
-      Key: keys.meeting(meetingId),
-      UpdateExpression: expression,
-      ExpressionAttributeNames: names,
-      ExpressionAttributeValues: values,
-    }),
-  );
+  try {
+    await doc.send(
+      new UpdateCommand({
+        TableName: TABLE,
+        Key: keys.meeting(meetingId),
+        UpdateExpression: expression,
+        ConditionExpression: 'attribute_exists(pk)',
+        ExpressionAttributeNames: names,
+        ExpressionAttributeValues: values,
+      }),
+    );
+    return true;
+  } catch (err) {
+    if (!(err instanceof ConditionalCheckFailedException)) throw err;
+    console.warn(`Meeting ${meetingId} no longer exists; update skipped`);
+    return false;
+  }
 }
 
 /**
