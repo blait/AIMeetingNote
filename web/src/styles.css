@@ -643,7 +643,7 @@ h3 { font-size: 13px; margin: 0; text-transform: uppercase; letter-spacing: 0.05
 .tg-day-head .dnum { font-size: 16px; font-weight: 600; }
 
 /* Capped height with a scroll, so the drawer never dominates the page. */
-.tg-body { overflow-y: auto; max-height: 360px; }
+.tg-body { overflow-y: auto; max-height: min(540px, 60vh); }
 .tg-inner { display: flex; position: relative; }
 .tg-hour-label { font-size: 10.5px; color: var(--muted); text-align: right; padding-right: 7px; }
 .tg-hour-label span { position: relative; top: -6px; }
@@ -685,8 +685,36 @@ h3 { font-size: 13px; margin: 0; text-transform: uppercase; letter-spacing: 0.05
 .tg-block.s-transcribing,
 .tg-block.s-summarizing,
 .tg-block.s-pending_upload { background: rgba(217, 161, 58, 0.16); border-color: var(--working); }
-.tg-block-time { color: var(--text-dim); font-variant-numeric: tabular-nums; }
-.tg-block-title { font-weight: 500; line-height: 1.25; overflow: hidden; }
+.tg-block-head { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; min-width: 0; }
+.tg-block-head .badge.compact { margin-left: 0; }
+.tg-block-time { color: var(--text-dim); font-variant-numeric: tabular-nums; line-height: 14px; }
+/*
+ * Blocks are buttons, and buttons do not wrap (see the base button rule), so the
+ * title was one clipped line however tall the block. Wrap it, anywhere: a title
+ * like "DocumentDB·MongoDB" has no space to break at. The line count is set per
+ * block from its height.
+ */
+.tg-block { white-space: normal; }
+.tg-block-title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-weight: 500;
+  line-height: 14px;
+}
+/* Two lines of room: time and title run on as one text. */
+.tg-block.flow .tg-block-time { margin-right: 3px; }
+.tg-block.flow .badge.compact { margin: 0 3px 0 0; vertical-align: 1px; }
+/* Too short to stack: time and title share one line. */
+.tg-block.inline { flex-direction: row; align-items: center; gap: 5px; padding-top: 1px; padding-bottom: 1px; }
+.tg-block.inline .tg-block-title {
+  display: block;
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
 .timegrid.single .tg-day-head {
   flex-direction: row;
   gap: 6px;

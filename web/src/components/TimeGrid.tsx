@@ -7,19 +7,27 @@
  */
 import { useEffect, useMemo, useRef } from 'react';
 import type { MeetingSummary } from '../api';
-import { DAY_MS, dayStartUtc, kstDayKey, kstTime, minutesIntoDay } from '../time';
+import { scopeLabel, scopesOf } from '../scopes';
+import { DAY_MS, dayStartUtc, formatDuration, kstDayKey, kstTime, minutesIntoDay } from '../time';
 import type { DayCell } from '../time';
 import { StatusBadge } from './StatusBadge';
 
-/** Pixels per hour. Tall enough that a 30-minute meeting is still readable. */
-const HOUR_PX = 48;
+/**
+ * Pixels per hour. At 48 a 30-minute meeting was 24px — room for its start time
+ * and nothing else. At 60 it holds the time and a line of title.
+ */
+const HOUR_PX = 60;
 /**
  * Where the grid scrolls to on open. Showing midnight wastes the whole viewport
  * on hours nobody holds meetings in.
  */
 const FIRST_USEFUL_HOUR = 8;
-/** Blocks shorter than this get padded so the title stays legible. */
-const MIN_BLOCK_MIN = 24;
+/** Blocks shorter than this are drawn this tall, enough for one line. */
+const MIN_BLOCK_MIN = 20;
+/** Line height of block text, in px; the title gets as many lines as fit. */
+const LINE_PX = 14;
+/** Vertical padding plus borders of a block, in px. */
+const BLOCK_CHROME_PX = 8;
 
 const WEEKDAY_NAMES = ['일', '월', '화', '수', '목', '금', '토'];
 
@@ -164,26 +172,59 @@ export function TimeGrid({ days, meetings, selectedId, onSelect }: Props) {
                 <div className="tg-now" style={{ top: `${(nowMin / 60) * HOUR_PX}px` }} />
               )}
 
-              {placed.map(({ meeting, topMin, heightMin, column, columns }) => (
-                <button
-                  key={meeting.meetingId}
-                  className={`tg-block s-${meeting.status.toLowerCase()} ${
-                    selectedId === meeting.meetingId ? 'sel' : ''
-                  }`}
-                  style={{
-                    top: `${(topMin / 60) * HOUR_PX}px`,
-                    height: `${(heightMin / 60) * HOUR_PX}px`,
-                    left: `calc(${(column / columns) * 100}% + 2px)`,
-                    width: `calc(${100 / columns}% - 4px)`,
-                  }}
-                  onClick={() => onSelect(meeting)}
-                  title={`${kstTime(meeting.startUtc)} ${meeting.title ?? ''}`}
-                >
-                  <span className="tg-block-time">{kstTime(meeting.startUtc)}</span>
-                  <span className="tg-block-title">{meeting.title ?? '(제목 생성 중)'}</span>
-                  {meeting.status !== 'DONE' && <StatusBadge status={meeting.status} compact />}
-                </button>
-              ))}
+              {placed.map(({ meeting, topMin, heightMin, column, columns }) => {
+                const heightPx = (heightMin / 60) * HOUR_PX;
+                const lines = Math.floor((heightPx - BLOCK_CHROME_PX) / LINE_PX);
+                // One line: "10:38 카카오게임즈 GPU…", rather than a start time with the
+                // title cut off below it. Two: time and title run on as one text, since
+                // a line to itself would leave the title a single line in a narrow
+                // column. Three or more: the time gets its own line and the title every
+                // line that is left, so a two-hour meeting shows all of it.
+                const layout = lines <= 1 ? 'inline' : lines === 2 ? 'flow' : 'stacked';
+                const title = meeting.title ?? '(제목 생성 중)';
+                const time = <span className="tg-block-time">{kstTime(meeting.startUtc)}</span>;
+                const badge = meeting.status !== 'DONE' && <StatusBadge status={meeting.status} compact />;
+                return (
+                  <button
+                    key={meeting.meetingId}
+                    className={`tg-block s-${meeting.status.toLowerCase()} ${layout} ${
+                      selectedId === meeting.meetingId ? 'sel' : ''
+                    }`}
+                    style={{
+                      top: `${(topMin / 60) * HOUR_PX}px`,
+                      height: `${heightPx}px`,
+                      left: `calc(${(column / columns) * 100}% + 2px)`,
+                      width: `calc(${100 / columns}% - 4px)`,
+                    }}
+                    onClick={() => onSelect(meeting)}
+                    // The whole of it on hover, for blocks too small or narrow to show it.
+                    title={[
+                      `${kstTime(meeting.startUtc)}${meeting.durationSec ? ` · ${formatDuration(meeting.durationSec)}` : ''}`,
+                      title,
+                      scopesOf(meeting).map(scopeLabel).join(', '),
+                    ].filter(Boolean).join('\n')}
+                  >
+                    {layout === 'flow' ? (
+                      <span className="tg-block-title" style={{ WebkitLineClamp: 2 }}>
+                        {time} {badge} {title}
+                      </span>
+                    ) : (
+                      <>
+                        <span className="tg-block-head">
+                          {time}
+                          {badge}
+                        </span>
+                        <span
+                          className="tg-block-title"
+                          style={layout === 'stacked' ? { WebkitLineClamp: lines - 1 } : undefined}
+                        >
+                          {title}
+                        </span>
+                      </>
+                    )}
+                  </button>
+                );
+              })}
             </div>
           );
         })}
