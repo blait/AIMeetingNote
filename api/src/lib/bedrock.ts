@@ -2,7 +2,7 @@
 import { BedrockRuntimeClient, ConverseCommand } from '@aws-sdk/client-bedrock-runtime';
 
 const client = new BedrockRuntimeClient({});
-const MODEL_ID = process.env.BEDROCK_MODEL_ID ?? 'global.anthropic.claude-sonnet-5';
+const MODEL_ID = process.env.BEDROCK_MODEL_ID ?? 'global.anthropic.claude-opus-5-5';
 
 /**
  * Rough token estimate used only to decide whether to map-reduce. Korean text
@@ -44,18 +44,30 @@ const MAX_ATTEMPTS = 4;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
+/**
+ * How hard the model thinks before answering: `output_config.effort`.
+ *
+ * Thinking cannot be switched off on Claude Opus 5.5 — `thinking: disabled` is a
+ * 400 — so effort is the only control, and it is sent on every call. Its default on
+ * Opus 5.5 is `medium`, not `high`, so leaving it out would silently change depth.
+ */
+export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
+/**
+ * For the note, the title and anything analytical. `high` keeps the depth Sonnet 5
+ * gave by default before the switch.
+ */
+export const DEFAULT_EFFORT: Effort = 'high';
+
 export interface ConverseOptions {
   /**
-   * Turns the model's own reasoning off, for work that is mechanical rather than
-   * analytical.
-   *
-   * Sonnet 5 reasons before answering by default, and the reasoning is billed against
-   * `maxTokens`. Correcting 151 short NVIDIA segments against Transcribe's text sent
-   * it into reasoning that consumed a 12k budget without writing one visible
-   * character, and a 48k budget after eight minutes — the window came back truncated.
-   * Off, the same window finished in 84 s using 8.4k tokens.
+   * Thinking depth; see `Effort`. Mechanical work wants `low`: reasoning is billed
+   * against `maxTokens`, and on Sonnet 5 correcting 151 short NVIDIA segments sent the
+   * model into reasoning that used a 48k budget over eight minutes without writing
+   * the answer. With reasoning off the same window took 84 s and 8.4k tokens; on
+   * Opus 5.5, where it cannot be off, `low` is the equivalent.
    */
-  noThinking?: boolean;
+  effort?: Effort;
 }
 
 export async function converseDetailed(
@@ -66,12 +78,15 @@ export async function converseDetailed(
   const command = new ConverseCommand({
     modelId: MODEL_ID,
     messages: [{ role: 'user', content: [{ text: prompt }] }],
-    // No `temperature`: Sonnet 5 rejects it as deprecated ("`temperature` is
+    // No `temperature`: current Claude models reject it ("`temperature` is
     // deprecated for this model") and the whole call fails.
     inferenceConfig: { maxTokens },
-    ...(options.noThinking
-      ? { additionalModelRequestFields: { thinking: { type: 'disabled' } } }
-      : {}),
+    // Adaptive thinking with an explicit effort. Accepted by Opus 5.5 and by Sonnet 5,
+    // so BEDROCK_MODEL_ID can point at either without a code change.
+    additionalModelRequestFields: {
+      thinking: { type: 'adaptive' },
+      output_config: { effort: options.effort ?? DEFAULT_EFFORT },
+    },
   });
 
   let res;

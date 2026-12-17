@@ -4,7 +4,7 @@
 엔드포인트는 CloudFront 하나뿐이다.
 
 두 개의 음성인식 엔진을 함께 돌리는 것이 이 프로젝트의 핵심이다 — NVIDIA Nemotron(음성 인식 +
-화자 분리)이 화자별 전사문을 만들고, Claude Sonnet이 그것을 Amazon Transcribe의 전사문과 대조해
+화자 분리)이 화자별 전사문을 만들고, Claude Opus 5.5가 그것을 Amazon Transcribe의 전사문과 대조해
 보정한 전사문과 노트를 만든다. GPU 서버가 꺼져 있거나 실패하면 Transcribe만으로 노트를 만든다.
 
 ---
@@ -20,7 +20,7 @@
 
 **전사와 노트**
 - 화자 분리(NVIDIA Nemotron 3 Diarization, 최대 8명)와 발언 시각. GPU 서버 없이는 Transcribe(최대 10명).
-- 두 엔진의 전사문을 Sonnet이 대조해 오인식을 보정한다. 영어 기술 용어를 원문 표기로 복원하는
+- 두 엔진의 전사문을 Opus 5.5가 대조해 오인식을 보정한다. 영어 기술 용어를 원문 표기로 복원하는
   것이 실제로 가장 큰 차이다 — 아래 [측정 결과](#측정-결과) 참고.
 - 노트는 `요약 / 논의사항 / 결정사항 / 액션아이템(담당·기한) / 후속 확인 필요` 형식. 제목은
   모델이 캘린더 일정용으로 30자 이내로 만든다.
@@ -183,7 +183,7 @@ Cognito Hosted UI (로그인 — AWS 관리 도메인)
    RefineFn ── SSM SendCommand → GPU 서버에서 NVIDIA Nemotron 전사 (화자 분리 포함)
           │ S3 → EventBridge (qwen-transcripts/*.turns.json, 실패 시 *.failed 도착)
           ▼
-   SummarizeFn ── Sonnet 이 NVIDIA 전사문을 Transcribe 와 대조해 보정 + 노트 → DONE
+   SummarizeFn ── Opus 5.5 가 NVIDIA 전사문을 Transcribe 와 대조해 보정 + 노트 → DONE
 
    ReaperFn (10분 주기) ── 중간에 멈춘 미팅 보정
 ```
@@ -233,7 +233,7 @@ JSON이 수백 KB로 DynamoDB 400KB 항목 한계를 넘는다.
 | Lambda | 6개 · Node 22 · ARM64 · 로그 보존 14일 |
 | Lambda Web Function | MCP 서버 1개 · nodejs24.x · 초당 100요청 상한 · 실행 환경 최대 2개 |
 | Transcribe | batch, `ko-KR`, `ShowSpeakerLabels`, 최대 10명 |
-| Bedrock | `global.anthropic.claude-sonnet-5` (Converse API) |
+| Bedrock | `global.anthropic.claude-opus-5-5` (Converse API). 보정은 effort `low`, 노트는 `high` |
 | GPU 서버 | g5.xlarge (A10G 22GB) 1대 상주, NVIDIA Nemotron 3.5 ASR + Nemotron 3 Diarization (NeMo) |
 | EventBridge | 규칙 4개(업로드, Transcribe 완료, GPU 전사문·실패 표식 도착, 리퍼 10분) |
 
@@ -243,7 +243,7 @@ JSON이 수백 KB로 DynamoDB 400KB 항목 한계를 넘는다.
 | `IngestFn` | 1024MB | 60s | mvhd 파싱, Transcribe 시작 |
 | `TranscribeCompleteFn` | 1024MB | 120s | 화자별 대화문 생성 |
 | `RefineFn` | 256MB | 60s | GPU 서버에 SSM 명령 전달만 |
-| `SummarizeFn` | 512MB | 900s | Sonnet 보정 + 노트 생성 |
+| `SummarizeFn` | 512MB | 900s | Opus 5.5 보정 + 노트 생성 |
 | `ReaperFn` | 512MB | 300s | 멈춘 미팅 복구 |
 
 ### 비용 (59분 회의 1건)
@@ -251,7 +251,7 @@ JSON이 수백 KB로 DynamoDB 400KB 항목 한계를 넘는다.
 | 항목 | 비용 |
 |---|---|
 | Transcribe batch 58.7분 × $0.006 | $0.352 |
-| Bedrock Sonnet (보정 + 노트) | ~$0.16 |
+| Bedrock (보정 + 노트) | ~$0.16 (Sonnet 5 시절 측정값. Opus 5.5로 바꾼 뒤 재측정 전) |
 | GPU g5.xlarge 전사 약 6분 (결합 파이프라인 실측 346초) | ~$0.10 |
 | S3 · Lambda · DynamoDB · CloudFront | 반올림 오차 |
 | **합계** | **약 $0.65** |
@@ -343,7 +343,7 @@ Transcribe만 쓰면 같은 단어를 `배드락`과 `베드락`으로 섞어 �
 겹침이 없고 화자마다 녹음 환경이 달라, 한 마이크로 녹음한 실제 회의보다 쉬운 조건이다.
 
 이 측정 뒤 정밀 전사 엔진을 Qwen3-ASR에서 NVIDIA 결합 파이프라인으로 교체했다(2026-10). 화자와
-단어가 한 엔진에서 함께 나온다. 단어는 NVIDIA를 기준으로 하되 Transcribe와 다르면 Sonnet이
+단어가 한 엔진에서 함께 나온다. 단어는 NVIDIA를 기준으로 하되 Transcribe와 다르면 Opus 5.5가
 문맥에 맞는 쪽을 고르고, NVIDIA가 놓친 발언은 Transcribe에서 되살린다.
 
 실제 회의 3건(23~68분)에는 화자 정답이 없어 정확도 대신 일치도를 봤다. 두 시스템이 모두 한

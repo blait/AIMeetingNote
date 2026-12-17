@@ -31,11 +31,11 @@ interface SummarizeEvent {
 }
 
 /**
- * Output ceiling for the transcript-correction call.
+ * Output ceiling for one transcript-correction window.
  *
- * The reply restates the entire transcript, so the budget scales with meeting
- * length: measured at ~25k tokens of Korean text for a 59-minute recording. 48k
- * leaves room for the longest meetings without reaching Sonnet's 64k limit.
+ * Each window restates its slice of the transcript, about as long as the input
+ * (~6,000 characters of Korean, a little over 6k tokens). 48k leaves room for the
+ * reasoning `low` effort still does, well inside Opus 5.5's 128k limit.
  */
 const RECONCILE_MAX_TOKENS = 48_000;
 
@@ -221,7 +221,7 @@ export const handler = async (event: SummarizeEvent): Promise<void> => {
  * `turns` is the base transcript; `slicesFor` cuts the other engine's text into one
  * slice per window, and `promptFor` builds the request from a window and its slice.
  */
-async function reconcileInWindows(
+export async function reconcileInWindows(
   turns: DialogueTurn[],
   slicesFor: (windows: DialogueTurn[][]) => string[],
   promptFor: (window: string, slice: string) => string,
@@ -275,8 +275,8 @@ async function reconcileInWindows(
       const result = await converseDetailed(
         promptFor(renderDialogue(window, {}), slice),
         RECONCILE_MAX_TOKENS,
-        // Correction, not analysis: see `ConverseOptions.noThinking`.
-        { noThinking: true },
+        // Correction, not analysis: see `ConverseOptions.effort`.
+        { effort: 'low' },
       );
       const parsed = parseReconciled(result.text);
       if (result.truncated || !parsed?.length) {
@@ -315,7 +315,7 @@ async function reconcileInWindows(
  * Transcribe has would then write it twice. Speakers are left out on purpose; see
  * `buildGpuReconcilePrompt`.
  */
-function timeSlices(windows: DialogueTurn[][], reference: DialogueTurn[]): string[] {
+export function timeSlices(windows: DialogueTurn[][], reference: DialogueTurn[]): string[] {
   const starts = windows.map((w, i) => (i === 0 ? -Infinity : (w[0]?.startSec ?? 0)));
   return windows.map((_, i) => {
     const from = starts[i] ?? -Infinity;
@@ -352,7 +352,7 @@ function proportionalSlices(windows: DialogueTurn[][], qwenText: string): string
  * The path taken when there is no GPU transcript to reconcile against, and the
  * fallback when reconciling overruns the token ceiling.
  */
-async function notePass(
+export async function notePass(
   dialogue: string,
   ctx: Parameters<typeof buildNotePrompt>[1],
 ): Promise<string> {

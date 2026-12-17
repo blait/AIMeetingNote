@@ -25,7 +25,7 @@ const API_DIR = path.join(__dirname, '..', '..', 'api');
 const WEB_DIST = path.join(__dirname, '..', '..', 'web', 'dist');
 
 /** Bedrock model used for note generation. Verified working in this account. */
-const BEDROCK_MODEL_ID = 'global.anthropic.claude-sonnet-5';
+const BEDROCK_MODEL_ID = 'global.anthropic.claude-opus-5-5';
 
 /**
  * Verified SES sender for invitation mail. Set via `-c sesSender=...` or the
@@ -82,6 +82,9 @@ export class MeetingSttStack extends cdk.Stack {
       billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
       timeToLiveAttribute: 'ttl',
       pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+      // Every meeting's record and every share pointer live here; a stack change
+      // that would replace or delete the table must fail instead.
+      deletionProtection: true,
       removalPolicy: RemovalPolicy.RETAIN,
     });
 
@@ -533,8 +536,8 @@ export class MeetingSttStack extends cdk.Stack {
         actions: ['bedrock:InvokeModel', 'bedrock:InvokeModelWithResponseStream'],
         resources: [
           `arn:aws:bedrock:${this.region}:${this.account}:inference-profile/${BEDROCK_MODEL_ID}`,
-          'arn:aws:bedrock:*::foundation-model/anthropic.claude-sonnet-5',
-          'arn:aws:bedrock:::foundation-model/anthropic.claude-sonnet-5',
+          'arn:aws:bedrock:*::foundation-model/anthropic.claude-opus-5-5',
+          'arn:aws:bedrock:::foundation-model/anthropic.claude-opus-5-5',
         ],
       }),
     );
