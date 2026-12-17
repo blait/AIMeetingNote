@@ -206,6 +206,67 @@ for key, sg in sgs.items():
 in_vpc = [k for k, v in of_type('AWS::Lambda::Function').items() if v['Properties'].get('VpcConfig')]
 check('only GraphFn runs inside the graph VPC', len(in_vpc) == 1 and in_vpc[0].startswith('GraphFn'), in_vpc)
 
+print()
+# ------------------------------------------------------------------ search
+def flatten(value):
+    """A policy document as text, with each role ARN reference replaced by ROLE:<logical id>."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, dict) and 'Fn::Join' in value:
+        sep, parts = value['Fn::Join']
+        return sep.join(flatten(p) for p in parts)
+    if isinstance(value, dict) and 'Fn::GetAtt' in value:
+        return f"ROLE:{value['Fn::GetAtt'][0]}"
+    raise ValueError(f'unexpected policy fragment {value}')
+
+
+def role_of(prefix):
+    roles = [k for k in of_type('AWS::IAM::Role') if k.startswith(prefix)]
+    return roles[0] if len(roles) == 1 else None
+
+
+collections = of_type('AWS::OpenSearchServerless::Collection')
+check('one search collection', len(collections) == 1, list(collections))
+col_name = next(iter(collections.values()))['Properties']['Name'] if collections else None
+groups = of_type('AWS::OpenSearchServerless::CollectionGroup')
+for key, g in groups.items():
+    limits = g['Properties'].get('CapacityLimits', {})
+    check(f'{key}: NextGen (scales to zero)', g['Properties'].get('Generation') == 'NEXTGEN')
+    check(f'{key}: capacity capped at 2 OCUs each way',
+          0 < limits.get('MaxIndexingCapacityInOcu', 999) <= 2 and 0 < limits.get('MaxSearchCapacityInOcu', 999) <= 2, limits)
+
+policies = of_type('AWS::OpenSearchServerless::SecurityPolicy')
+enc = [json.loads(flatten(p['Properties']['Policy'])) for p in policies.values() if p['Properties']['Type'] == 'encryption']
+check('search collection encrypted at rest', any(f'collection/{col_name}' in r['Resource'] for e in enc for r in e['Rules']))
+net = [json.loads(flatten(p['Properties']['Policy'])) for p in policies.values() if p['Properties']['Type'] == 'network']
+net_rules = [r for doc in net for stmt in doc for r in stmt['Rules']]
+check('search network policy opens the collection only, never its dashboard',
+      bool(net_rules) and all(r['ResourceType'] == 'collection' and r['Resource'] == [f'collection/{col_name}'] for r in net_rules),
+      net_rules)
+
+access = [json.loads(flatten(p['Properties']['Policy'])) for p in of_type('AWS::OpenSearchServerless::AccessPolicy').values()]
+stmts = [st for doc in access for st in doc]
+writer, api_role, mcp_role = role_of('SearchIndexFnServiceRole'), role_of('ApiFnServiceRole'), role_of('McpRole')
+WRITE = {'aoss:CreateIndex', 'aoss:UpdateIndex', 'aoss:DeleteIndex', 'aoss:WriteDocument', 'aoss:*'}
+principals = sorted(p for st in stmts for p in st['Principal'])
+check('search data access names exactly SearchIndexFn, ApiFn and the MCP server',
+      principals == sorted(f'ROLE:{r}' for r in (writer, api_role, mcp_role) if r), principals)
+for st in stmts:
+    perms = {perm for r in st['Rules'] for perm in r['Permission']}
+    check(f"search access '{st.get('Description', '')}': index rules only, on this collection",
+          all(r['ResourceType'] == 'index' and r['Resource'] == [f'index/{col_name}/*'] for r in st['Rules']), st['Rules'])
+    if st['Principal'] != [f'ROLE:{writer}']:
+        check(f'search readers cannot write: {st["Principal"]}', not (perms & WRITE), perms)
+
+api_access = sorted({ref for k, v in of_type('AWS::IAM::Policy').items()
+                     for stmt in v['Properties']['PolicyDocument']['Statement']
+                     if 'aoss:APIAccessAll' in (stmt['Action'] if isinstance(stmt['Action'], list) else [stmt['Action']])
+                     for ref in [r.get('Ref') for r in v['Properties'].get('Roles', [])]})
+mcp_inline = [k for k, v in of_type('AWS::IAM::Role').items() if k == mcp_role
+              and any('aoss:APIAccessAll' in json.dumps(p) for p in v['Properties'].get('Policies', []))]
+check('aoss:APIAccessAll granted to those three roles only',
+      sorted(api_access + mcp_inline) == sorted(r for r in (writer, api_role, mcp_role) if r), api_access + mcp_inline)
+
 if failures:
     print(f'{len(failures)} check(s) FAILED:', ', '.join(failures))
     sys.exit(1)

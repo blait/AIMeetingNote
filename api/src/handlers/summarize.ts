@@ -1,5 +1,6 @@
 /** Generates the meeting note, and the calendar title, from the dialogue. */
 import { InvokeCommand, LambdaClient } from '@aws-sdk/client-lambda';
+import { startIndexing } from '../lib/search-client';
 import { getMeeting, updateMeeting } from '../lib/ddb';
 import { formatOffset, renderDialogue } from '../lib/diarize';
 import type { DialogueTurn } from '../lib/diarize';
@@ -220,6 +221,7 @@ export const handler = async (event: SummarizeEvent): Promise<void> => {
 
     console.log(`Note written for ${meetingId}: title="${title ?? '(none)'}" ${body.length} chars`);
     await startGraphExtraction(meetingId);
+    await startIndexing({ op: 'index', meetingId });
   } catch (err) {
     const reason = `Summarization failed: ${(err as Error).message}`;
     console.error(reason);

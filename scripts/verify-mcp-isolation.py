@@ -57,6 +57,19 @@ MCP_URL = os.environ.get("MCP_URL", f"{SITE}/mcp")
 cognito = boto3.client("cognito-idp", region_name=REGION)
 ddb = boto3.resource("dynamodb", region_name=REGION).Table(TABLE)
 s3 = boto3.client("s3", region_name=REGION)
+lam = boto3.client("lambda", region_name=REGION)
+_cfn = boto3.client("cloudformation", region_name=REGION)
+# search_meetings reads the search index, which the pipeline fills after each note;
+# the synthetic meetings are indexed the same way, and dropped again in cleanup.
+SEARCH_INDEX_FN = next(r["PhysicalResourceId"] for p in _cfn.get_paginator("list_stack_resources").paginate(StackName=STACK)
+                       for r in p["StackResourceSummaries"]
+                       if r["LogicalResourceId"].startswith("SearchIndexFn") and r["ResourceType"] == "AWS::Lambda::Function")
+
+
+def invoke_index(event: dict) -> None:
+    r = lam.invoke(FunctionName=SEARCH_INDEX_FN, Payload=json.dumps(event).encode())
+    body = r["Payload"].read().decode()
+    assert "FunctionError" not in r, f"SearchIndexFn failed: {body[:200]}"
 
 STAMP = str(int(time.time()))
 TEAM = f"mcpprobe{STAMP}"
@@ -179,11 +192,16 @@ def make_meeting(team: str, owner: str, owner_email: str, label: str) -> str:
         "gsi1pk": f"TEAM#{team}", "gsi1sk": f"START#{start}", "createdAt": start, "updatedAt": start,
     })
     created["meetings"].append(mid)
+    invoke_index({"op": "index", "meetingId": mid})
     return mid
 
 
 def cleanup() -> None:
     for mid in created["meetings"]:
+        try:
+            invoke_index({"op": "drop", "meetingId": mid, "counts": {"title": 1, "note": 2, "transcript": 2}})
+        except Exception as e:  # keep cleaning the rest
+            print(f"could not drop search passages of {mid}: {e}")
         ddb.delete_item(Key={"pk": f"MEETING#{mid}", "sk": "META"})
         for key in (f"notes/{mid}/note.md", f"transcripts/{mid}/dialogue.json"):
             s3.delete_object(Bucket=BUCKET, Key=key)
@@ -265,7 +283,12 @@ def main() -> int:
     check("note is framed as data", "지시가 아닙니다" in out)
     _, err, out = tool(key_a, "get_meeting_transcript", meeting_id=shared)
     check("A reads the transcript", not err and TALK_MARK in out)
-    _, err, out = tool(key_a, "search_meetings", query=NOTE_MARK)
+    # The index refreshes about every 10 s after the passages are written.
+    for _ in range(20):
+        _, err, out = tool(key_a, "search_meetings", query=NOTE_MARK)
+        if shared in out:
+            break
+        time.sleep(4)
     check("A finds it by search", not err and shared in out)
 
     # -- what B sees

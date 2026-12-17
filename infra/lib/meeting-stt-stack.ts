@@ -12,6 +12,7 @@ import {
   aws_lambda_nodejs as nodejs,
   aws_logs as logs,
   aws_neptune as neptune,
+  aws_opensearchserverless as aoss,
   aws_s3 as s3,
   aws_s3_deployment as s3deploy,
   aws_ssm as ssm,
@@ -287,13 +288,74 @@ export class MeetingSttStack extends cdk.Stack {
     extractGraphFn.addToRolePolicy(bedrockInvoke);
     graphFn.grantInvoke(extractGraphFn);
 
+    // ----------------------------------------------------------------- search
+    // Meeting search in OpenSearch Serverless: one document per passage of a title,
+    // note or transcript, with Korean word analysis and a Titan embedding for
+    // meaning search. NextGen scales to zero after ten idle minutes, so an unused
+    // index costs nothing but its storage; the first search after that is slow.
+    //
+    // Reached over its public endpoint, but only with a SigV4 signature from one of
+    // three roles named in the data access policy below: SearchIndexFn writes, the
+    // API and the MCP server read. The index holds no permission data — readers
+    // filter to the meetings the caller may read, decided from the live table.
+    const searchName = `${this.stackName.toLowerCase()}-search`;
+    const searchEncryption = new aoss.CfnSecurityPolicy(this, 'SearchEncryption', {
+      name: `${searchName}-enc`,
+      type: 'encryption',
+      policy: JSON.stringify({ Rules: [{ ResourceType: 'collection', Resource: [`collection/${searchName}`] }], AWSOwnedKey: true }),
+    });
+    // The collection only: no rule for its dashboard, so the dashboard is unreachable.
+    const searchNetwork = new aoss.CfnSecurityPolicy(this, 'SearchNetwork', {
+      name: `${searchName}-net`,
+      type: 'network',
+      policy: JSON.stringify([{ Rules: [{ ResourceType: 'collection', Resource: [`collection/${searchName}`] }], AllowFromPublic: true }]),
+    });
+    const searchGroup = new aoss.CfnCollectionGroup(this, 'SearchGroup', {
+      name: `${searchName}-group`,
+      generation: 'NEXTGEN',
+      // NextGen refuses DISABLED; it scales to zero regardless.
+      standbyReplicas: 'ENABLED',
+      // A spending cap: never more than 2 OCUs each for indexing and search.
+      capacityLimits: { maxIndexingCapacityInOcu: 2, maxSearchCapacityInOcu: 2 },
+    });
+    const searchCollection = new aoss.CfnCollection(this, 'SearchCollection', {
+      name: searchName,
+      type: 'VECTORSEARCH',
+      collectionGroupName: searchGroup.name,
+      description: 'Meeting passages: Korean full-text and Titan embeddings',
+    });
+    searchCollection.addDependency(searchEncryption);
+    searchCollection.addDependency(searchNetwork);
+    searchCollection.addDependency(searchGroup);
+    const searchEndpoint = searchCollection.attrCollectionEndpoint;
+    /** IAM half of access; which indexes and operations is the data access policy's half. */
+    const searchApiAccess = new iam.PolicyStatement({ actions: ['aoss:APIAccessAll'], resources: [searchCollection.attrArn] });
+    const embedInvoke = new iam.PolicyStatement({
+      actions: ['bedrock:InvokeModel'],
+      resources: [`arn:aws:bedrock:${this.region}::foundation-model/amazon.titan-embed-text-v2:0`],
+    });
+
+    const searchIndexFn = makeFn('SearchIndexFn', 'search-index', {
+      memorySize: 512,
+      timeout: Duration.minutes(5),
+      // Rewriting a meeting's passages is idempotent, so the default retries are safe.
+      environment: { ...commonEnv, SEARCH_ENDPOINT: searchEndpoint },
+    });
+    searchIndexFn.addToRolePolicy(searchApiAccess);
+    searchIndexFn.addToRolePolicy(embedInvoke);
+
     const summarizeFn = makeFn('SummarizeFn', 'summarize', {
       memorySize: 512,
       // Bedrock on a long transcript, plus the map-reduce path for outliers.
       timeout: Duration.minutes(15),
-      environment: { ...commonEnv, EXTRACT_FUNCTION_NAME: extractGraphFn.functionName },
+      environment: {
+        ...commonEnv,
+        EXTRACT_FUNCTION_NAME: extractGraphFn.functionName,
+        SEARCH_INDEX_FUNCTION_NAME: searchIndexFn.functionName,
+      },
     });
     extractGraphFn.grantInvoke(summarizeFn);
+    searchIndexFn.grantInvoke(summarizeFn);
 
     /**
      * Launches the GPU worker that re-transcribes with Qwen3-ASR.
@@ -357,9 +419,14 @@ export class MeetingSttStack extends cdk.Stack {
         SUMMARIZE_FUNCTION_NAME: summarizeFn.functionName,
         CONFIG_PARAM_PREFIX: configPrefix,
         GRAPH_FUNCTION_NAME: graphFn.functionName,
+        SEARCH_ENDPOINT: searchEndpoint,
+        SEARCH_INDEX_FUNCTION_NAME: searchIndexFn.functionName,
       },
     });
     graphFn.grantInvoke(apiFn);
+    searchIndexFn.grantInvoke(apiFn);
+    apiFn.addToRolePolicy(searchApiAccess);
+    apiFn.addToRolePolicy(embedInvoke);
 
     apiFn.addToRolePolicy(
       new iam.PolicyStatement({
@@ -438,8 +505,12 @@ export class MeetingSttStack extends cdk.Stack {
         DATA_BUCKET: dataBucket.bucketName,
         USER_POOL_ID: userPool.userPoolId,
         GRAPH_FUNCTION_NAME: graphFn.functionName,
+        SEARCH_ENDPOINT: searchEndpoint,
       },
       statements: [
+        // search_meetings: read the passages of meetings this server has decided the key may read.
+        searchApiAccess,
+        embedInvoke,
         // The graph tools read through GraphFn, which reads only the graphs of
         // meetings this server has already decided the key may read.
         new iam.PolicyStatement({ actions: ['lambda:InvokeFunction'], resources: [graphFn.functionArn] }),
@@ -590,6 +661,35 @@ export class MeetingSttStack extends cdk.Stack {
     table.grantReadWriteData(extractGraphFn);
     dataBucket.grantRead(extractGraphFn, 'transcripts/*');
     dataBucket.grantRead(extractGraphFn, 'notes/*');
+    table.grantReadWriteData(searchIndexFn);
+    dataBucket.grantRead(searchIndexFn, 'transcripts/*');
+    dataBucket.grantRead(searchIndexFn, 'notes/*');
+
+    // Who may touch the search index, and how: SearchIndexFn writes; the API and the
+    // MCP server only read. Nothing else, and no person, is named.
+    const searchIndexes = [`index/${searchName}/*`];
+    new aoss.CfnAccessPolicy(this, 'SearchDataAccess', {
+      name: `${searchName}-data`,
+      type: 'data',
+      policy: cdk.Stack.of(this).toJsonString([
+        {
+          Description: 'SearchIndexFn writes meeting passages',
+          Rules: [
+            {
+              ResourceType: 'index',
+              Resource: searchIndexes,
+              Permission: ['aoss:CreateIndex', 'aoss:DescribeIndex', 'aoss:UpdateIndex', 'aoss:ReadDocument', 'aoss:WriteDocument'],
+            },
+          ],
+          Principal: [searchIndexFn.role!.roleArn],
+        },
+        {
+          Description: 'The API and the MCP server read meeting passages',
+          Rules: [{ ResourceType: 'index', Resource: searchIndexes, Permission: ['aoss:DescribeIndex', 'aoss:ReadDocument'] }],
+          Principal: [apiFn.role!.roleArn, mcp.role.roleArn],
+        },
+      ]),
+    });
 
     // The API presigns uploads, so it needs the PutObject permission it is
     // signing for; it reads back only the derived text artifacts.

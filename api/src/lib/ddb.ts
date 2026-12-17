@@ -124,6 +124,10 @@ export interface MeetingItem {
   graphError?: string;
   graphExtractedAt?: string;
   graphCounts?: Record<string, number>;
+  /** When the meeting's passages were last written to the search index. */
+  searchIndexedAt?: string;
+  /** Passages stored per kind (title, note, transcript), so a delete can name them all. */
+  searchCounts?: Partial<Record<'title' | 'note' | 'transcript', number>>;
   /** Set when a human edited the note, so regeneration can warn before discarding it. */
   noteEditedAt?: string;
   speakers?: string[];

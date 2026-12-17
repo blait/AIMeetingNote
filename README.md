@@ -28,6 +28,17 @@
 - 전사문은 카카오톡 같은 말풍선 UI. 화자별 색·아바타, 연속 발언 묶기.
 - 화자 라벨(`spk_0`)에 실제 이름을 지정하면 전사문과 노트에 반영된다.
 
+**회의 검색**
+- 왼쪽 검색창 하나로 제목·노트·전사문 전체를 찾는다. 단어 검색과 의미 검색을 함께 한다.
+  - 단어 검색: 한국어는 두 글자씩 겹쳐 자른 조각으로 찾아 「마이그레이션을」에서도 「마이그레이션」이
+    걸리고, 「M8I」 같은 영문·숫자는 통째로 찾는다.
+  - 의미 검색: 표기가 달라도(오딘/Odin), 음성 인식이 잘못 받아 적었어도(「오인 마이그레이션」) 뜻이
+    가까운 곳을 찾는다. 그 단어가 없고 뜻만 비슷한 곳은 「뜻이 비슷한 곳」으로 따로 표시한다.
+- 결과는 회의별로 묶고, 어디서 걸렸는지(제목 / 노트 / 전사문 몇 분·누가)와 발췌문을 보여 준다.
+  찾은 단어는 강조한다.
+- 입력하면 불러온 목록의 제목·미리보기로 먼저 거르고, 본문 결과가 도착하면 그것으로 바꾼다.
+- 볼 수 있는 회의만 찾는다(목록과 같은 규칙). 웹은 목록과 같은 최근 180일을 찾는다.
+
 **일정과 공유**
 - 일별·주별·월별 캘린더. 접을 수 있고 기본 화면은 최근 노트 목록이다.
 - 팀(Cognito 그룹) 단위 공유. 한 노트를 여러 팀에 동시 공유할 수 있고 "나만 보기"도 된다.
@@ -59,6 +70,7 @@
 - 웹에서 연결 키를 발급받아 에이전트 설정에 붙여 넣으면 끝. 키 유효기간은 30/90/365일.
 - 도구 6개: `list_meetings`(최신순 목록), `search_meetings`(제목·노트 검색), `get_meeting_note`,
   `get_meeting_transcript`(화자별 전사문, 길면 나눠서), `search_graph`(관계 그래프에서 대상 찾기),
+  ※ `search_meetings`는 위 「회의 검색」과 같은 색인을 쓴다(제목·노트·전사문, 단어+의미).
   `graph_connections`(한 대상의 모든 연결과 근거).
 - 키를 폐기하거나, 팀에서 빠지거나, 비밀번호를 바꾸면 에이전트는 다음 요청부터 바로 볼 수 없다.
 
@@ -205,6 +217,12 @@ Cognito Hosted UI (로그인 — AWS 관리 도메인)
    GraphFn (VPC, 외부 경로 없음) ──SPARQL 8182, IAM──> Neptune (RDF, 회의마다 named graph)
       ▲ ApiFn(GET /api/graph) · MCP 서버가 "읽을 수 있는 회의 ID 목록"을 넘겨 호출
 
+   SearchIndexFn ── 노트 작성·수정, 제목 변경, 삭제 때 비동기 호출
+          │ 제목·노트·전사문을 문단 단위로 자르고 Titan V2로 임베딩
+          ▼
+   OpenSearch Serverless (NextGen, 벡터 컬렉션) ── 한국어 단어 + 의미 검색
+      ▲ ApiFn(GET /api/search) · MCP search_meetings 가 읽을 수 있는 회의 ID로 걸러 조회
+
    ReaperFn (10분 주기) ── 중간에 멈춘 미팅 보정
 ```
 
@@ -234,6 +252,19 @@ GraphFn은 `VALUES ?g`로 그 그래프들만 묻는다 — 쿼리 안에 팀 �
 발언 시각·추론 여부를 단 Assertion 노드이고, 직접 말했고 원문에서 확인된 것만 평범한 트리플로도
 쓴다. 어휘(클래스 7개, 관계 10개)와 SHACL 모양은 `api/src/graph/ontology.ts` 한 곳에서 나온다.
 
+**검색 색인에는 권한 정보가 없다.** 문단마다 회의 ID만 붙어 있다. 읽을 때 API와 MCP 서버가
+목록과 같은 규칙으로 읽을 수 있는 회의 ID를 먼저 정하고, 그 ID로만 걸러서 묻는다. 그래서 공유를
+풀거나 팀에서 빠지면 색인을 고칠 것 없이 다음 검색부터 바로 안 보인다. 색인에 쓰는 것은
+SearchIndexFn 하나이고, API와 MCP 서버는 읽기 권한만 있다(데이터 접근 정책으로 강제). 공개 엔드포인트
+지만 이 세 역할의 SigV4 서명 없이는 들어갈 수 없고, 대시보드는 네트워크 정책에서 아예 열지 않았다.
+
+**한국어 형태소 분석만으로는 부족했다.** OpenSearch의 nori 분석기는 「M8I」를 m/8/i로,
+「알파라이」를 알파/라/이로 자르고, 「이었으나」「거죠」「입니다」에서 나온 「이」가 거의 모든 문단에
+걸렸다. 그래서 주 검색은 두 글자 조각(영문·숫자는 통째로)으로 하고, nori는 구절 일치에만 쓴다.
+의미 검색의 기준값(유사도 0.27)은 실제 문단 2,141개로 쟀다. 엉뚱한 질문 4개(양자컴퓨터·야유회·축구·
+배당금)의 최고점이 0.19~0.24였고, 실제 질문의 관련 문단은 0.29~0.64였다(「오인 마이그레이션」은
+0.385). 질문 9개로 잰 출발점이라 회의가 쌓이면 다시 잰다.
+
 **Neptune은 나갈 길이 없는 VPC 안에 있다.** 서브넷은 isolated, NAT·IGW·라우트가 없다. Neptune
 보안그룹은 GraphFn 보안그룹에서 오는 8182만 받고, GraphFn은 Neptune 8182로만 나간다. IAM 인증이라
 비밀번호도 없다. VPC 안에서 도는 함수는 GraphFn 하나뿐이다(나머지가 VPC 밖에 있어야 Bedrock·
@@ -262,7 +293,7 @@ JSON이 수백 KB로 DynamoDB 400KB 항목 한계를 넘는다.
 | CloudFront | PriceClass 200(서울 포함), OAC 3개(S3, API, MCP), `errorResponses` 없음 |
 | DynamoDB | 단일 테이블, on-demand, PK `pk` / SK `sk`, GSI1(팀·시각), TTL, PITR 35일 |
 | Cognito | 사용자 풀(자체가입 차단), Hosted UI(CLASSIC), 팀 = `team-*` 그룹, 관리자 = `admins` |
-| Lambda | 8개 · Node 22 · ARM64 · 로그 보존 14일 |
+| Lambda | 9개 · Node 22 · ARM64 · 로그 보존 14일 |
 | Lambda Web Function | MCP 서버 1개 · nodejs24.x · 초당 100요청 상한 · 실행 환경 최대 2개 |
 | Transcribe | batch, `ko-KR`, `ShowSpeakerLabels`, 최대 10명 |
 | Bedrock | `global.anthropic.claude-opus-5-5` (Converse API). 보정은 effort `low`, 노트는 `high` |
@@ -270,6 +301,8 @@ JSON이 수백 KB로 DynamoDB 400KB 항목 한계를 넘는다.
 | EventBridge | 규칙 4개(업로드, Transcribe 완료, GPU 전사문·실패 표식 도착, 리퍼 10분) |
 | Neptune | Database 1.5.0.1, db.t4g.medium 1대, IAM 인증, 저장 암호화, 삭제 보호, 백업 7일 |
 | VPC | 그래프 전용. isolated 서브넷 2개(AZ 2개), NAT·IGW 없음 |
+| OpenSearch Serverless | NextGen 컬렉션 그룹(10분 쉬면 0으로, 최대 OCU 검색 2·색인 2), 벡터 컬렉션 1개, AWS 소유 키 암호화 |
+| Bedrock 임베딩 | `amazon.titan-embed-text-v2:0`, 1024차원 |
 
 | 함수 | 메모리 | 타임아웃 | 역할 |
 |---|---|---|---|
@@ -281,6 +314,7 @@ JSON이 수백 KB로 DynamoDB 400KB 항목 한계를 넘는다.
 | `ReaperFn` | 512MB | 300s | 멈춘 미팅 복구 |
 | `ExtractGraphFn` | 512MB | 900s | 관계 추출, 검증, 그래프 기록 (재시도 없음 — 실패는 `graphStatus: FAILED`) |
 | `GraphFn` | 512MB | 60s | Neptune에 닿는 유일한 함수. 쓰기·지우기·읽을 회의만 묶어 읽기 |
+| `SearchIndexFn` | 512MB | 300s | 검색 색인에 쓰는 유일한 함수. 회의를 문단으로 잘라 임베딩해 쓰고, 남은 문단·지운 회의를 정리 |
 
 ### 비용 (59분 회의 1건)
 
@@ -290,6 +324,7 @@ JSON이 수백 KB로 DynamoDB 400KB 항목 한계를 넘는다.
 | Bedrock (보정 + 노트) | ~$0.16 (Sonnet 5 시절 측정값. Opus 5.5로 바꾼 뒤 재측정 전) |
 | GPU g5.xlarge 전사 약 6분 (결합 파이프라인 실측 346초) | ~$0.10 |
 | Bedrock 관계 추출 (Opus 5.5, effort high) | ~$0.25 (이 회의가 아니라 회의 75건의 실측 중앙값, 최대 $0.66) |
+| Bedrock 검색 임베딩 (Titan V2, 1K 토큰당 $0.00002) | 반올림 오차 (기존 회의 75건 전부가 약 2센트, 추정) |
 | S3 · Lambda · DynamoDB · CloudFront | 반올림 오차 |
 | **합계** | **약 $0.86** |
 
@@ -305,6 +340,11 @@ aws ec2 start-instances --instance-ids <id> --region us-east-1
 I/O 요청 100만 건당 $0.20이 붙는다(us-east-1 표시 가격). 회의 4건을 넣었을 때 트리플이 1,190개였으니
 회의 수백 건까지는 저장·I/O 비용이 인스턴스 비용에 비해 무시할 만하다(추정).
 쓰지 않는 동안 줄이려면 `aws neptune stop-db-cluster`로 멈출 수 있지만 7일 뒤 자동으로 다시 켜진다.
+
+**검색은 쓰는 동안 시간당 $0.72다.** OpenSearch Serverless는 OCU 시간당 $0.24이고, 쓰는 동안 검색 2 +
+색인 1 OCU가 떠 있었다(CloudWatch 실측). 10분간 아무도 검색하지 않으면 0으로 내려가 저장 비용만
+남는다(문단 2,141개면 벡터와 본문을 합쳐 약 10MB, 추정). 업무 시간 내내 누군가 검색하면 하루 약 $6, 하루 1~2시간이면
+$1 안팎이다(추정). 대신 한동안 안 쓰다가 하는 첫 검색은 느리다 — 아래 「알려진 제약」.
 
 정지해도 설치와 모델 캐시는 EBS에 남는다. 서버가 꺼져 있으면 `RefineFn`이 자동으로 Transcribe
 전사문만으로 노트를 만들므로 회의를 잃지 않는다. GPU를 제외한 나머지는 전부 scale-to-zero다.
@@ -436,6 +476,9 @@ COGNITO_ID_TOKEN=<admin token> MEETING_ID=<id> \
 .venv/bin/python scripts/verify-recording-dedupe.py # 녹음 1건 = 회의 1건 (임시 계정, 오디오 업로드 없음)
 .venv/bin/python scripts/verify-invite-and-preferences.py # 팀 생성·초대 범위·색상 저장 (임시 계정·팀)
 .venv/bin/python scripts/verify-graph-isolation.py  # 관계 그래프 격리 (임시 계정·팀, 합성 그래프)
+.venv/bin/python scripts/verify-search-isolation.py # 회의 검색 격리 23항목 (임시 계정·팀, 합성 회의)
+npx esbuild api/test/search.manual.ts --bundle --platform=node --format=cjs \
+  --outfile=api/test/.search-test.cjs && node api/test/.search-test.cjs  # 문단 자르기·결과 합치기
 npx esbuild api/test/graph.manual.ts --bundle --platform=node --format=cjs \
   --outfile=api/test/.graph-test.cjs && node api/test/.graph-test.cjs  # 추출 검증 단계 단위 검사
 ```
@@ -444,6 +487,17 @@ npx esbuild api/test/graph.manual.ts --bundle --platform=node --format=cjs \
 점이 되므로, 그 점에 붙어 오는 근거가 읽을 수 있는 회의 것뿐인지가 핵심이다. 웹 API와 MCP 도구
 양쪽에서 남의 팀·위조한 "나만 보기" 그룹·추출 표시가 없는 회의의 사실이 오지 않는지, 공유를 걸고
 풀거나 팀에서 빠지면 다음 호출에 바로 반영되는지, 회의를 지우면 그래프도 지워지는지 본다.
+
+`verify-search-isolation.py`는 웹 API와 MCP 양쪽에서 남의 팀·위조한 "나만 보기" 그룹의 회의가 검색되지
+않는지, 공유·팀 제외가 다음 검색에 바로 반영되는지, 노트·제목을 고치면 새 단어로 찾히는지, 회의를 지우면
+그 글이 색인에서 실제로 지워지는지(지운 뒤 레코드를 되살려도 안 찾히는지) 본다.
+
+기존 회의를 검색 색인에 넣을 때(또는 색인이 빠진 회의를 다시 할 때):
+
+```bash
+.venv/bin/python scripts/backfill-search.py --dry-run
+.venv/bin/python scripts/backfill-search.py [--all]
+```
 
 기존 회의를 그래프에 넣을 때(또는 추출이 실패한 회의를 다시 할 때):
 
@@ -471,6 +525,7 @@ npx esbuild api/test/graph.manual.ts --bundle --platform=node --format=cjs \
 | 메타데이터·상태 | DynamoDB (본문 없음, 키와 500자 프리뷰만) |
 | AI 에이전트 연결 키 | DynamoDB — SHA-256 해시만. 평문은 발급 응답에 한 번만 |
 | 관계 그래프 | Neptune — 회의마다 named graph `urn:mn:graph:meeting:<meetingId>`. 회의를 지우면 함께 지운다 |
+| 검색 색인 | OpenSearch Serverless `passages-v2` — 제목·노트·전사문의 문단 사본과 임베딩. 회의를 지우면 함께 지운다 |
 | 업로드 전 녹음 | 브라우저 IndexedDB (업로드 확인 후 삭제) |
 
 버킷은 퍼블릭 차단이고 presigned GET도 쓰지 않는다. 모든 읽기가 API Lambda를 거치며 거기서 팀
@@ -498,6 +553,14 @@ npx esbuild api/test/graph.manual.ts --bundle --platform=node --format=cjs \
   사용자의 에이전트(와 그 모델 제공자)에게 전달된다. 회사 정책상 외부 모델에 보내면 안 되는
   회의라면 키를 발급하지 않는다. 문제가 생기면 엔드포인트의 `RateLimit`을 0으로 바꿔 전체를
   즉시 막을 수 있다.
+- **한동안 아무도 검색하지 않았다면 첫 검색이 느리다.** 검색 서버가 10분 쉬면 0으로 내려가고 다시 뜨는
+  시간이다. 검색창을 누르는 순간 서버를 깨우기 시작하므로, 11분 쉰 뒤 검색창을 누르고 5초 뒤 검색어를
+  넣었을 때 결과는 입력 후 16.4초에 왔다(깨우기 전에는 26.0초). 그동안 검색창은 불러온 목록에서 제목으로
+  먼저 거른 결과와 「검색 서버를 깨우는 중」을 보여 주고, 첫 시도가 시간 안에 못 끝나면 한 번 더 묻는다.
+  깨어 있을 때는 중앙값 1.15초(16회, 이 Mac에서 CloudFront 경유). 항상 빠르게 하려면 최소 OCU를 두면
+  되지만 그만큼 고정비가 생긴다.
+- **「뜻이 비슷한 곳」은 관련이 약할 수 있다.** 의미 검색은 기준값을 넘은 문단만 보여 주지만, 비슷한
+  말투의 다른 이야기가 걸리기도 한다. 그래서 단어가 실제로 있는 결과와 따로 표시한다.
 - **관계 그래프는 노트를 만들 때 한 번 뽑는다.** 노트를 손으로 고치거나 화자 이름을 바꿔도 그래프는
   그대로다. 「노트 재생성」을 하면 다시 뽑는다. 추출은 모델이 하므로 빠뜨리거나 잘못 이을 수 있다 —
   그래서 연결마다 원문을 달고, 원문이 확인되지 않거나 추론한 연결은 점선으로 구분한다. 기존 회의 75건에서

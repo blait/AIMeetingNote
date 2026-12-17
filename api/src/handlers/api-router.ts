@@ -58,6 +58,9 @@ import {
 } from '../lib/users';
 import { DATA_BUCKET, getJson, getText, putText, s3 } from '../lib/s3io';
 import { invokeGraph, readableGraph } from '../lib/graph-client';
+import { startIndexing } from '../lib/search-client';
+import { searchMeetings } from '../search/search';
+import { warm as warmSearch } from '../search/opensearch';
 
 const lambda = new LambdaClient({});
 const SUMMARIZE_FN = process.env.SUMMARIZE_FUNCTION_NAME!;
@@ -149,6 +152,12 @@ export const handler = async (event: FunctionUrlEvent): Promise<Reply> => {
     if (method === 'GET' && path === '/session') return await sessionRoute(caller);
     if (method === 'GET' && path === '/preferences') return json(200, await getPreferences(caller.sub));
     if (method === 'GET' && path === '/graph') return await graphRoute(caller, query);
+    if (method === 'GET' && path === '/search') return await searchRoute(caller, query);
+    if (method === 'POST' && path === '/search/warm') {
+      // Best effort: the page asks when the search box gets focus; failure changes nothing.
+      await warmSearch().catch((err: Error) => console.warn(`Search warm-up failed: ${err.message}`));
+      return json(200, { ok: true });
+    }
     if (method === 'PUT' && path === '/preferences') return await savePreferencesRoute(caller, event);
     if (method === 'POST' && path === '/password') return await changePasswordRoute(caller, event);
     if (path === '/mcp-keys' || path.startsWith('/mcp-keys/')) return await mcpKeysRoute(caller, method, path, event);
@@ -415,6 +424,34 @@ async function graphRoute(caller: Caller, query: Record<string, string | undefin
   return json(200, graph);
 }
 
+/**
+ * Searches the title, note and transcript of the meetings the caller may read —
+ * by words (Korean-aware) and by meaning — optionally within one of their teams.
+ */
+async function searchRoute(caller: Caller, query: Record<string, string | undefined>): Promise<Reply> {
+  const q = (query.q ?? '').trim();
+  if (!q) throw new BadRequest('검색어를 입력해 주세요');
+  if (q.length > 100) throw new BadRequest('검색어는 100자까지입니다');
+  let teams = caller.teams;
+  if (query.team) {
+    const wanted = query.team === 'personal' ? personalTeam(caller.sub) : query.team.trim().toLowerCase();
+    if (!caller.teams.includes(wanted)) throw new Forbidden('속해 있지 않은 팀입니다');
+    teams = [wanted];
+  }
+  const days = Math.min(Math.max(Number(query.days) || 730, 7), 730);
+  const now = Date.now();
+  const result = await searchMeetings({
+    callerTeams: caller.teams,
+    queryTeams: teams,
+    fromUtc: new Date(now - days * 86_400_000).toISOString(),
+    toUtc: new Date(now + 30 * 86_400_000).toISOString(),
+    query: q,
+    limit: 30,
+  });
+  console.log(`Search: ${result.results.length} meetings of ${result.searched}`);
+  return json(200, result);
+}
+
 /** What a scope id may look like: a team id as `users.ts` creates them, or 나만 보기. */
 const SCOPE_ID = /^(personal|[a-z0-9][a-z0-9-]{1,30})$/;
 const HEX_COLOR = /^#[0-9a-f]{6}$/;
@@ -662,6 +699,7 @@ async function saveNoteRoute(meeting: MeetingItem, event: FunctionUrlEvent): Pro
     // A meeting whose note was written by hand is done, whatever the pipeline said.
     ...(meeting.status === 'FAILED' ? { status: 'DONE' as const, failureReason: undefined } : {}),
   });
+  await startIndexing({ op: 'index', meetingId: meeting.meetingId, parts: ['note'] });
 
   return json(200, { message: 'Saved', noteKey });
 }
@@ -765,6 +803,9 @@ async function patchRoute(
   if (Object.keys(patch).length === 0 && !newTeams) throw new BadRequest('Nothing to update');
 
   if (Object.keys(patch).length > 0) await updateMeeting(meeting.meetingId, patch);
+  if (patch.title !== undefined) {
+    await startIndexing({ op: 'index', meetingId: meeting.meetingId, parts: ['title'] });
+  }
 
   // Share pointers are written after the meeting, so they index the settled time.
   if (newTeams) {
@@ -792,6 +833,9 @@ async function deleteRoute(meeting: MeetingItem): Promise<Reply> {
     await invokeGraph({ op: 'drop', meetingId: meeting.meetingId }).catch((err: Error) =>
       console.error(`Graph for deleted meeting ${meeting.meetingId} not dropped: ${err.message}`),
     );
+  }
+  if (meeting.searchIndexedAt) {
+    await startIndexing({ op: 'drop', meetingId: meeting.meetingId, counts: meeting.searchCounts });
   }
   return json(200, { message: 'Deleted', meetingId: meeting.meetingId });
 }

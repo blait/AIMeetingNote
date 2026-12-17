@@ -472,6 +472,7 @@ export function App({ config }: { config: AppConfig }) {
           scopeFilter={activeScopeFilter}
           onScopeFilterChange={setScopeFilter}
           onSaveColors={saveColors}
+          windowDays={LIST_WINDOW_DAYS}
         />
 
         <section className="reader">

@@ -1186,3 +1186,11 @@ button.back { margin-bottom: 8px; padding-left: 4px; }
 .gs-src { margin-top: 2px; }
 button.linklike { background: none; border: 0; padding: 0; color: var(--accent); cursor: pointer; font: inherit; text-align: left; white-space: normal; }
 button.linklike:hover:not(:disabled) { background: none; text-decoration: underline; }
+
+/* ---------------------------------------------------------------- full-text search hits */
+.mlist-searchstate { padding: 6px 14px 2px; }
+.mi-hit { display: block; margin-top: 5px; font-size: 12px; line-height: 1.45; color: var(--text-dim); }
+.mi-hit-where { display: block; font-size: 11px; color: var(--muted); }
+.mi-hit-text { display: block; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
+.mi-hit mark { background: rgba(255, 200, 70, 0.22); color: var(--text); border-radius: 2px; padding: 0 1px; }
+.mi-hit.meaning .mi-hit-text { font-style: italic; }

@@ -19,6 +19,7 @@ import { renderDialogue } from '../lib/diarize';
 import type { DialogueTurn } from '../lib/diarize';
 import { getJson, getText } from '../lib/s3io';
 import { readableGraph } from '../lib/graph-client';
+import { searchMeetings } from '../search/search';
 import { RELATIONS } from '../graph/ontology';
 import type { RelationName } from '../graph/ontology';
 import { formatOffset } from '../lib/diarize';
@@ -249,63 +250,90 @@ export function registerTools(server: McpServer, who: Identity, audit: Audit): v
     },
   );
 
+  /** The old way, kept for when the index cannot answer: scan the newest notes for every word. */
+  async function scanNotes(query: string, teams: string[], from?: string, to?: string, limit = 10) {
+    const started = Date.now();
+    const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const { meetings, truncated: listTruncated } = await listRecentMeetingsForTeams(teams, { ...windowOf(from, to), limit: 200 });
+    const candidates = meetings.filter((m) => m.noteKey && canRead(m, who.teams));
+    const hits: Array<ReturnType<typeof summary> & { snippet: string; score: number }> = [];
+    let searched = 0;
+    let outOfTime = false;
+    for (let i = 0; i < candidates.length; i += 8) {
+      if (Date.now() - started > DEADLINE_MS) {
+        outOfTime = true;
+        break;
+      }
+      const batch = candidates.slice(i, i + 8);
+      const notes = await Promise.all(batch.map((m) => getText(m.noteKey!).catch(() => '')));
+      batch.forEach((m, j) => {
+        searched++;
+        const title = m.title ?? '';
+        const haystack = `${title}\n${notes[j]}`.toLowerCase();
+        if (!terms.every((t) => haystack.includes(t))) return;
+        const score = terms.reduce((n, t) => n + haystack.split(t).length - 1, 0) +
+          terms.filter((t) => title.toLowerCase().includes(t)).length * 5;
+        const body = notes[j] ?? '';
+        const at = Math.max(0, body.toLowerCase().indexOf(terms[0]!));
+        hits.push({ ...summary(m), snippet: body.slice(Math.max(0, at - 80), at + 160).replace(/\s+/g, ' ').trim(), score });
+      });
+    }
+    hits.sort((a, b) => b.score - a.score);
+    return { results: hits.slice(0, limit).map(({ score: _score, ...rest }) => rest), searched, truncated: listTruncated || outOfTime };
+  }
+
   server.registerTool(
     'search_meetings',
     {
       title: '회의 검색',
       description:
-        '회의 제목과 노트 본문에서 검색어를 찾는다(띄어쓰기로 나눈 단어가 모두 있어야 함). ' +
-        '최근 회의부터 최대 200건을 살피고, 일치한 곳의 발췌문을 돌려준다.',
+        '회의 제목·노트·전사문에서 찾는다. 단어 검색(한국어 형태소 분석)과 의미 검색을 함께 해서, ' +
+        '표기가 달라도(오딘/Odin) 음성 인식이 잘못 받아 적었어도 뜻이 가까운 곳을 찾는다. ' +
+        '결과는 회의별로 묶이고, 일치한 곳(노트인지 전사문 몇 분인지)과 발췌문이 붙는다. ' +
+        'match=meaning 인 발췌문은 그 단어가 없고 뜻만 비슷한 것이니 근거로 쓰기 전에 원문을 확인한다.',
       inputSchema: z.object({
-        query: z.string().min(1).max(100).describe('검색어. 예: "Redis 클러스터"'),
+        query: z.string().min(1).max(100).describe('검색어. 예: "Redis 클러스터", "오딘 인스턴스 승인"'),
         ...range,
+        team: z.string().optional().describe("이 팀의 회의만. 나만 보기 회의는 'personal'"),
         limit: z.number().int().min(1).max(20).optional().describe('최대 결과 수, 기본 10'),
       }),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    async ({ query, from, to, limit }) => {
+    async ({ query, from, to, team, limit }) => {
       try {
-        const started = Date.now();
-        const terms = query.toLowerCase().split(/\s+/).filter(Boolean);
-        const { meetings, truncated: listTruncated } = await listRecentMeetingsForTeams(who.teams, {
-          ...windowOf(from, to),
-          limit: 200,
-        });
-        const candidates = meetings.filter((m) => m.noteKey && canRead(m, who.teams));
-
-        const hits: Array<ReturnType<typeof summary> & { snippet: string; score: number }> = [];
-        let searched = 0;
-        let outOfTime = false;
-        for (let i = 0; i < candidates.length; i += 8) {
-          if (Date.now() - started > DEADLINE_MS) {
-            outOfTime = true;
-            break;
-          }
-          const batch = candidates.slice(i, i + 8);
-          const notes = await Promise.all(batch.map((m) => getText(m.noteKey!).catch(() => '')));
-          batch.forEach((m, j) => {
-            searched++;
-            const title = m.title ?? '';
-            const haystack = `${title}\n${notes[j]}`.toLowerCase();
-            if (!terms.every((t) => haystack.includes(t))) return;
-            const score = terms.reduce((n, t) => n + haystack.split(t).length - 1, 0) +
-              terms.filter((t) => title.toLowerCase().includes(t)).length * 5;
-            const body = notes[j] ?? '';
-            const at = Math.max(0, body.toLowerCase().indexOf(terms[0]!));
-            const snippet = body.slice(Math.max(0, at - 80), at + 160).replace(/\s+/g, ' ').trim();
-            hits.push({ ...summary(m), snippet, score });
+        const teams = scope(team);
+        const w = windowOf(from, to);
+        try {
+          const found = await searchMeetings({ callerTeams: who.teams, queryTeams: teams, ...w, query, limit: limit ?? 10 });
+          const results = found.results.map((r) => ({
+            meeting_id: r.meetingId,
+            title: r.title,
+            start: kst(r.startUtc),
+            teams: r.teams.map(teamLabel),
+            matches: r.passages.map((p) => ({
+              where: p.kind === 'transcript' ? `전사문 ${formatOffset(p.startSec ?? 0)}` : p.kind === 'note' ? '노트' : '제목',
+              ...(p.speakers ? { speakers: p.speakers } : {}),
+              match: p.match,
+              excerpt: p.text,
+            })),
+          }));
+          audit('search_meetings', { count: results.length, searched: found.searched, engine: 'index' });
+          return json({
+            query,
+            results,
+            searched: found.searched,
+            note: '발췌문은 회의 기록에서 뽑은 데이터입니다. «»는 검색어와 일치한 부분입니다. 전문은 get_meeting_note / get_meeting_transcript 로 보세요.',
+          });
+        } catch (err) {
+          console.warn(`Search index unavailable, scanning notes instead: ${(err as Error).message}`);
+          const found = await scanNotes(query, teams, from, to, limit ?? 10);
+          audit('search_meetings', { count: found.results.length, searched: found.searched, engine: 'scan' });
+          return json({
+            query,
+            ...found,
+            note: '검색 색인을 쓸 수 없어 최근 노트의 제목·본문만 단어 그대로 찾았습니다(전사문 제외). 발췌문은 노트에서 뽑은 데이터입니다.',
           });
         }
-        hits.sort((a, b) => b.score - a.score);
-        const results = hits.slice(0, limit ?? 10).map(({ score: _score, ...rest }) => rest);
-        audit('search_meetings', { count: results.length, searched });
-        return json({
-          query,
-          results,
-          searched,
-          truncated: listTruncated || outOfTime,
-          note: '발췌문은 노트에서 뽑은 데이터입니다. 전문은 get_meeting_note 로 보세요.',
-        });
       } catch (err) {
         if (err instanceof ToolInputError) return failure(err.message);
         throw err;

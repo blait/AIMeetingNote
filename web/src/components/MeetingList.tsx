@@ -6,8 +6,9 @@
  * a week. So this is a dense, scannable list of recent meetings, newest first,
  * grouped by day.
  */
-import { useMemo, useState } from 'react';
-import type { MeetingSummary } from '../api';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { api } from '../api';
+import type { MeetingSummary, SearchPassage, SearchResponse } from '../api';
 import { scopeLabel, scopesOf } from '../scopes';
 import { formatDuration, kstDayKey, kstTime, kstToday } from '../time';
 import { ScopeBar } from './ScopeBar';
@@ -28,6 +29,50 @@ interface Props {
   onScopeFilterChange: (scope: string) => void;
   /** Saves the whole colour map; rejects with a message the editor shows. */
   onSaveColors: (colors: Record<string, string>) => Promise<void>;
+  /** How far back the list reaches; the full-text search looks just as far. */
+  windowDays: number;
+}
+
+/** Waits this long after the last keystroke before asking the server. */
+const SEARCH_DEBOUNCE_MS = 350;
+/** After this long without an answer, say the server is waking up. */
+const SLOW_MS = 3_000;
+/** The search server sleeps after 10 idle minutes; waking it more often than this is pointless. */
+const WARM_EVERY_MS = 5 * 60_000;
+let lastWarm = 0;
+
+/**
+ * Wakes the search server when the search box gets focus, so a search typed after
+ * a quiet spell does not wait the ~20 s it takes to start.
+ */
+function warmSearch() {
+  if (Date.now() - lastWarm < WARM_EVERY_MS) return;
+  lastWarm = Date.now();
+  api.warmSearch().catch(() => undefined);
+}
+
+const fmtAt = (sec: number) => {
+  const s = Math.max(0, Math.floor(sec));
+  return `${Math.floor(s / 3600)}:${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+};
+
+function where(p: SearchPassage): string {
+  if (p.kind === 'title') return '제목';
+  if (p.kind === 'note') return '노트';
+  const who = p.speakers?.length ? ` · ${p.speakers.join(', ')}` : '';
+  return `전사문 ${fmtAt(p.startSec ?? 0)}${who}`;
+}
+
+/** «matched» words as <mark>, everything else as text — never as HTML. */
+function Excerpt({ text }: { text: string }) {
+  const parts = text.split(/(«[^»]*»)/g).filter(Boolean);
+  return (
+    <>
+      {parts.map((part, i) =>
+        part.startsWith('«') && part.endsWith('»') ? <mark key={i}>{part.slice(1, -1)}</mark> : <span key={i}>{part}</span>,
+      )}
+    </>
+  );
 }
 
 /** "오늘"/"어제" read faster than a date for the meetings people actually want. */
@@ -58,6 +103,7 @@ export function MeetingList({
   scopeFilter,
   onScopeFilterChange,
   onSaveColors,
+  windowDays,
 }: Props) {
   /** The colour editor's working copy; undefined while it is closed. */
   const [draft, setDraft] = useState<Record<string, string>>();
@@ -97,6 +143,53 @@ export function MeetingList({
 
   const total = groups.reduce((n, [, list]) => n + list.length, 0);
 
+  /**
+   * The server's full-text search: notes and transcripts in full, by words and by
+   * meaning. Until it answers (or if it cannot), the list above filters what is
+   * already loaded by title and preview, so typing always shows something at once.
+   */
+  const [found, setFound] = useState<{ key: string; result?: SearchResponse; error?: string }>();
+  const [slow, setSlow] = useState(false);
+  const latest = useRef('');
+  const trimmed = query.trim();
+  const searchKey = `${trimmed}\u0000${scopeFilter}`;
+  useEffect(() => {
+    latest.current = searchKey;
+    if (!trimmed) {
+      setFound(undefined);
+      return;
+    }
+    setSlow(false);
+    const ask = () => api.search({ q: trimmed, team: scopeFilter || undefined, days: windowDays });
+    const slowTimer = setTimeout(() => latest.current === searchKey && setSlow(true), SEARCH_DEBOUNCE_MS + SLOW_MS);
+    const timer = setTimeout(() => {
+      // One retry: a first search after a quiet spell can run out of time while the
+      // server starts; by the second attempt it is up.
+      ask()
+        .catch(() => (latest.current === searchKey ? ask() : Promise.reject(new Error('superseded'))))
+        .then((result) => latest.current === searchKey && setFound({ key: searchKey, result }))
+        .catch((err: Error) => latest.current === searchKey && setFound({ key: searchKey, error: err.message }));
+    }, SEARCH_DEBOUNCE_MS);
+    return () => {
+      clearTimeout(timer);
+      clearTimeout(slowTimer);
+    };
+  }, [searchKey, trimmed, scopeFilter, windowDays]);
+
+  const current = found?.key === searchKey ? found : undefined;
+  const byId = useMemo(() => new Map(meetings.map((m) => [m.meetingId, m])), [meetings]);
+  /** Server hits that are in the loaded list (so they can be opened), then local title matches it missed. */
+  const ranked = useMemo(() => {
+    if (!current?.result) return undefined;
+    const hits = current.result.results
+      .map((h) => ({ meeting: byId.get(h.meetingId), passages: h.passages }))
+      .filter((h): h is { meeting: MeetingSummary; passages: SearchPassage[] } => !!h.meeting);
+    const seen = new Set(hits.map((h) => h.meeting.meetingId));
+    // Not in the index yet (still being processed, or just renamed): still findable by title.
+    const extra = groups.flatMap(([, list]) => list).filter((m) => !seen.has(m.meetingId));
+    return [...hits, ...extra.map((meeting) => ({ meeting, passages: [] as SearchPassage[] }))];
+  }, [current, byId, groups]);
+
   return (
     <div className="mlist">
       <div className="mlist-search">
@@ -104,6 +197,7 @@ export function MeetingList({
           type="search"
           value={query}
           onChange={(e) => onQueryChange(e.target.value)}
+          onFocus={warmSearch}
           placeholder="회의 검색"
           aria-label="회의 검색"
         />
@@ -172,7 +266,63 @@ export function MeetingList({
       </div>
 
       <div className="mlist-body">
-        {total === 0 && (
+        {trimmed && (
+          <div className="mlist-searchstate muted small">
+            {current?.result
+              ? `제목·노트·전사문에서 ${ranked?.length ?? 0}건`
+              : current?.error
+                ? '본문 검색을 못 했습니다. 제목과 미리보기에서만 찾았습니다.'
+                : slow
+                  ? '검색 서버를 깨우는 중… 한동안 안 쓰면 첫 검색은 20초쯤 걸립니다'
+                  : '노트와 전사문까지 찾는 중…'}
+          </div>
+        )}
+
+        {ranked ? (
+          ranked.length === 0 ? (
+            <p className="muted mlist-empty">검색 결과가 없습니다.</p>
+          ) : (
+            <div className="mlist-group">
+              {ranked.map(({ meeting: m, passages }) => {
+                const scopes = scopesOf(m);
+                return (
+                  <button
+                    key={m.meetingId}
+                    className={`mlist-item ${selectedId === m.meetingId ? 'sel' : ''} s-${m.status.toLowerCase()}`}
+                    onClick={() => onSelect(m)}
+                  >
+                    <ScopeBar scopes={scopes} colors={colors} className="mi-bar" />
+                    <div className="mi-top">
+                      <span className="mi-time">{dayLabel(kstDayKey(m.startUtc))} {kstTime(m.startUtc)}</span>
+                      <span className="mi-scopes">
+                        {scopes.map((s) => (
+                          <span key={s} className="mi-scope">
+                            <span className="scope-dot" style={{ background: colors[s] }} />
+                            {scopeLabel(s)}
+                          </span>
+                        ))}
+                      </span>
+                    </div>
+                    <div className="mi-title">{m.title ?? m.originalFilename ?? '제목 없음'}</div>
+                    {passages.map((p, i) => (
+                      <div key={i} className={`mi-hit ${p.match === 'meaning' ? 'meaning' : ''}`}>
+                        <span className="mi-hit-where">
+                          {where(p)}
+                          {p.match === 'meaning' && ' · 뜻이 비슷한 곳'}
+                        </span>
+                        <span className="mi-hit-text">
+                          <Excerpt text={p.text} />
+                        </span>
+                      </div>
+                    ))}
+                  </button>
+                );
+              })}
+            </div>
+          )
+        ) : null}
+
+        {!ranked && total === 0 && (
           <p className="muted mlist-empty">
             {query.trim()
               ? '검색 결과가 없습니다.'
@@ -182,7 +332,7 @@ export function MeetingList({
           </p>
         )}
 
-        {groups.map(([dayKey, list]) => (
+        {!ranked && groups.map(([dayKey, list]) => (
           <div key={dayKey} className="mlist-group">
             <div className="mlist-day">{dayLabel(dayKey)}</div>
             {list.map((m) => {

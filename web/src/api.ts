@@ -45,6 +45,32 @@ export interface ManagedUser {
   isAdmin: boolean;
 }
 
+/** One place in a meeting that matched a search. */
+export interface SearchPassage {
+  kind: 'title' | 'note' | 'transcript';
+  /** Matched words are wrapped in «» when found by word search. */
+  text: string;
+  startSec?: number;
+  speakers?: string[];
+  /** word: the words are there; meaning: only similar in meaning; both. */
+  match: 'word' | 'meaning' | 'both';
+}
+
+export interface SearchHit {
+  meetingId: string;
+  title: string;
+  startUtc: string;
+  teams: string[];
+  score: number;
+  passages: SearchPassage[];
+}
+
+export interface SearchResponse {
+  query: string;
+  results: SearchHit[];
+  searched: number;
+}
+
 /** One thing in the knowledge graph: a customer, workload, milestone, issue, resource, response or person. */
 export interface GraphNode {
   id: string;
@@ -361,6 +387,19 @@ export const api = {
   },
 
   /** The knowledge graph of the meetings the caller may read. */
+  /** Title, note and transcript of the readable meetings, by words and by meaning. */
+  async search(opts: { q: string; team?: string; days?: number }): Promise<SearchResponse> {
+    const q = new URLSearchParams({ q: opts.q });
+    if (opts.team) q.set('team', opts.team);
+    if (opts.days) q.set('days', String(opts.days));
+    return asJson(await request(`/search?${q}`));
+  },
+
+  /** Wakes the search server ahead of a search; the answer carries nothing. */
+  async warmSearch(): Promise<void> {
+    await request('/search/warm', { method: 'POST', body: {} });
+  },
+
   async graph(opts: { team?: string; days?: number } = {}): Promise<GraphResponse> {
     const q = new URLSearchParams();
     if (opts.team) q.set('team', opts.team);
