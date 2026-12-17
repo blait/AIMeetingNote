@@ -7,9 +7,10 @@
  */
 import { useEffect, useMemo, useRef } from 'react';
 import type { MeetingSummary } from '../api';
-import { scopeLabel, scopesOf } from '../scopes';
+import { scopeBoxStyle, scopeLabel, scopesOf } from '../scopes';
 import { DAY_MS, dayStartUtc, formatDuration, kstDayKey, kstTime, minutesIntoDay } from '../time';
 import type { DayCell } from '../time';
+import { ScopeBar } from './ScopeBar';
 import { StatusBadge } from './StatusBadge';
 
 /**
@@ -36,6 +37,8 @@ interface Props {
   meetings: MeetingSummary[];
   selectedId?: string;
   onSelect: (meeting: MeetingSummary) => void;
+  /** Scope id → colour, the same map the list uses. */
+  colors: Record<string, string>;
 }
 
 interface Placed {
@@ -106,7 +109,7 @@ function place(meetings: MeetingSummary[], dayKey: string): Placed[] {
   return placed;
 }
 
-export function TimeGrid({ days, meetings, selectedId, onSelect }: Props) {
+export function TimeGrid({ days, meetings, selectedId, onSelect, colors }: Props) {
   const byDay = useMemo(() => {
     const map = new Map<string, MeetingSummary[]>();
     for (const m of meetings) {
@@ -182,6 +185,7 @@ export function TimeGrid({ days, meetings, selectedId, onSelect }: Props) {
                 // line that is left, so a two-hour meeting shows all of it.
                 const layout = lines <= 1 ? 'inline' : lines === 2 ? 'flow' : 'stacked';
                 const title = meeting.title ?? '(제목 생성 중)';
+                const scopes = scopesOf(meeting);
                 const time = <span className="tg-block-time">{kstTime(meeting.startUtc)}</span>;
                 const badge = meeting.status !== 'DONE' && <StatusBadge status={meeting.status} compact />;
                 return (
@@ -191,6 +195,7 @@ export function TimeGrid({ days, meetings, selectedId, onSelect }: Props) {
                       selectedId === meeting.meetingId ? 'sel' : ''
                     }`}
                     style={{
+                      ...scopeBoxStyle(scopes, colors),
                       top: `${(topMin / 60) * HOUR_PX}px`,
                       height: `${heightPx}px`,
                       left: `calc(${(column / columns) * 100}% + 2px)`,
@@ -201,9 +206,10 @@ export function TimeGrid({ days, meetings, selectedId, onSelect }: Props) {
                     title={[
                       `${kstTime(meeting.startUtc)}${meeting.durationSec ? ` · ${formatDuration(meeting.durationSec)}` : ''}`,
                       title,
-                      scopesOf(meeting).map(scopeLabel).join(', '),
+                      scopes.map(scopeLabel).join(', '),
                     ].filter(Boolean).join('\n')}
                   >
+                    <ScopeBar scopes={scopes} colors={colors} className="tg-bar" />
                     {layout === 'flow' ? (
                       <span className="tg-block-title" style={{ WebkitLineClamp: 2 }}>
                         {time} {badge} {title}

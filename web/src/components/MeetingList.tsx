@@ -10,6 +10,7 @@ import { useMemo, useState } from 'react';
 import type { MeetingSummary } from '../api';
 import { scopeLabel, scopesOf } from '../scopes';
 import { formatDuration, kstDayKey, kstTime, kstToday } from '../time';
+import { ScopeBar } from './ScopeBar';
 import { StatusBadge } from './StatusBadge';
 
 interface Props {
@@ -193,11 +194,7 @@ export function MeetingList({
                 onClick={() => onSelect(m)}
               >
                 {/* Who can read it, at a glance: one band per scope, top to bottom. */}
-                <span className="mi-bar" aria-hidden>
-                  {scopes.map((s) => (
-                    <i key={s} style={{ background: colors[s] }} />
-                  ))}
-                </span>
+                <ScopeBar scopes={scopes} colors={colors} className="mi-bar" />
                 <div className="mi-top">
                   <span className="mi-time">{kstTime(m.startUtc)}</span>
                   {m.durationSec ? (

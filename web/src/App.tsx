@@ -423,6 +423,7 @@ export function App({ config }: { config: AppConfig }) {
               meetings={calendarMeetings}
               selectedId={selectedId}
               onSelect={openMeeting}
+              colors={scopeColors}
               onOpenDay={(dayKey) => {
                 setAnchorDay(dayKey);
                 setMode('day');
@@ -434,6 +435,7 @@ export function App({ config }: { config: AppConfig }) {
               meetings={calendarMeetings}
               selectedId={selectedId}
               onSelect={openMeeting}
+              colors={scopeColors}
             />
           )}
         </section>

@@ -68,3 +68,24 @@ export function resolveColors(scopes: string[], saved: Record<string, string>): 
   }
   return out;
 }
+
+/** `#rrggbb` at the given opacity, for tinting a box in its scope's colour. */
+export function tint(hex: string, alpha: number): string {
+  const n = Number.parseInt(hex.slice(1), 16);
+  if (!/^#[0-9a-f]{6}$/i.test(hex) || Number.isNaN(n)) return `rgba(91, 149, 255, ${alpha})`;
+  return `rgba(${(n >> 16) & 255}, ${(n >> 8) & 255}, ${n & 255}, ${alpha})`;
+}
+
+/**
+ * CSS custom properties that colour a calendar box by its first scope: the border,
+ * and the fill at rest, on hover and when selected.
+ */
+export function scopeBoxStyle(scopes: string[], colors: Record<string, string>): Record<string, string> {
+  const color = colors[scopes[0] ?? ''] ?? '#5b95ff';
+  return {
+    '--scope': color,
+    '--scope-bg': tint(color, 0.18),
+    '--scope-bg-hover': tint(color, 0.3),
+    '--scope-bg-sel': tint(color, 0.42),
+  };
+}

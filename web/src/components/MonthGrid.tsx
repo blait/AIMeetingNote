@@ -7,8 +7,10 @@
  */
 import { useMemo } from 'react';
 import type { MeetingSummary } from '../api';
+import { scopeBoxStyle, scopeLabel, scopesOf } from '../scopes';
 import { kstDayKey, kstTime } from '../time';
 import type { DayCell } from '../time';
+import { ScopeBar } from './ScopeBar';
 import { StatusBadge } from './StatusBadge';
 
 const WEEKDAY_NAMES = ['일', '월', '화', '수', '목', '금', '토'];
@@ -21,9 +23,11 @@ interface Props {
   selectedId?: string;
   onSelect: (meeting: MeetingSummary) => void;
   onOpenDay: (dayKey: string) => void;
+  /** Scope id → colour, the same map the list uses. */
+  colors: Record<string, string>;
 }
 
-export function MonthGrid({ days, meetings, selectedId, onSelect, onOpenDay }: Props) {
+export function MonthGrid({ days, meetings, selectedId, onSelect, onOpenDay, colors }: Props) {
   const byDay = useMemo(() => {
     const map = new Map<string, MeetingSummary[]>();
     for (const m of meetings) {
@@ -67,20 +71,25 @@ export function MonthGrid({ days, meetings, selectedId, onSelect, onOpenDay }: P
                 {day.dayOfMonth}
               </button>
 
-              {shown.map((m) => (
+              {shown.map((m) => {
+                const scopes = scopesOf(m);
+                return (
                 <button
                   key={m.meetingId}
                   className={`chip s-${m.status.toLowerCase()} ${
                     selectedId === m.meetingId ? 'sel' : ''
                   }`}
+                  style={scopeBoxStyle(scopes, colors)}
                   onClick={() => onSelect(m)}
-                  title={`${kstTime(m.startUtc)} ${m.title ?? ''}`}
+                  title={[`${kstTime(m.startUtc)} ${m.title ?? ''}`, scopes.map(scopeLabel).join(', ')].join('\n')}
                 >
+                  <ScopeBar scopes={scopes} colors={colors} className="chip-bar" />
                   <span className="chip-time">{kstTime(m.startUtc)}</span>
                   <span className="chip-title">{m.title ?? '(제목 생성 중)'}</span>
                   {m.status !== 'DONE' && <StatusBadge status={m.status} compact />}
                 </button>
-              ))}
+                );
+              })}
 
               {hidden > 0 && (
                 <button className="chip more" onClick={() => onOpenDay(day.key)}>

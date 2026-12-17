@@ -359,19 +359,16 @@ h3 { font-size: 13px; margin: 0; text-transform: uppercase; letter-spacing: 0.05
  * scope's colour. Status has its own badge in the row, so the edge no longer
  * repeats it.
  */
-.mi-bar {
+.scope-bar {
   position: absolute;
-  left: 3px;
-  top: 6px;
-  bottom: 6px;
-  width: 4px;
   display: flex;
   flex-direction: column;
   gap: 1px;
   border-radius: 2px;
   overflow: hidden;
 }
-.mi-bar i { flex: 1; }
+.scope-bar i { flex: 1; }
+.mi-bar { left: 3px; top: 6px; bottom: 6px; width: 4px; }
 .mi-scopes { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; margin-left: auto; min-width: 0; }
 .mi-scope {
   display: inline-flex;
@@ -614,17 +611,18 @@ h3 { font-size: 13px; margin: 0; text-transform: uppercase; letter-spacing: 0.05
   padding: 3px 6px;
   font-size: 11.5px;
   text-align: left;
-  background: var(--surface-2);
+  /* Tinted by its first sharing scope (set inline); the bar says every scope. */
+  position: relative;
+  padding-left: 9px;
+  background: var(--scope-bg, var(--surface-2));
   border: 1px solid transparent;
-  border-left: 3px solid var(--border-strong);
   border-radius: 4px;
   overflow: hidden;
 }
-.chip.sel { border-color: var(--accent); background: var(--accent-dim); }
-.chip.s-done { border-left-color: var(--done); }
-.chip.s-failed { border-left-color: var(--failed); }
-.chip.s-transcribing, .chip.s-summarizing, .chip.s-pending_upload { border-left-color: var(--working); }
-.chip.more { justify-content: center; color: var(--muted); border-left-color: transparent; }
+.chip:hover:not(:disabled) { background: var(--scope-bg-hover, var(--surface-3)); }
+.chip.sel { border-color: var(--scope, var(--accent)); background: var(--scope-bg-sel, var(--accent-dim)); }
+.chip.more { justify-content: center; color: var(--muted); }
+.chip-bar { left: 2px; top: 3px; bottom: 3px; width: 3px; }
 .chip-time { color: var(--muted); flex-shrink: 0; font-variant-numeric: tabular-nums; }
 .chip-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
@@ -675,16 +673,17 @@ h3 { font-size: 13px; margin: 0; text-transform: uppercase; letter-spacing: 0.05
   font-size: 11px;
   text-align: left;
   border-radius: 4px;
-  background: rgba(91, 149, 255, 0.2);
-  border: 1px solid var(--accent);
-  border-left-width: 3px;
+  /*
+   * In the colour of its first sharing scope (set inline), like the list; the bar
+   * on the left carries every scope. Status is the badge's job, not the fill's.
+   */
+  padding-left: 10px;
+  background: var(--scope-bg, rgba(91, 149, 255, 0.2));
+  border: 1px solid var(--scope, var(--accent));
 }
-.tg-block:hover { background: rgba(91, 149, 255, 0.32); }
-.tg-block.sel { background: rgba(91, 149, 255, 0.42); box-shadow: 0 0 0 1px var(--accent); }
-.tg-block.s-failed { background: rgba(240, 85, 76, 0.16); border-color: var(--failed); }
-.tg-block.s-transcribing,
-.tg-block.s-summarizing,
-.tg-block.s-pending_upload { background: rgba(217, 161, 58, 0.16); border-color: var(--working); }
+.tg-block:hover:not(:disabled) { background: var(--scope-bg-hover, rgba(91, 149, 255, 0.32)); }
+.tg-block.sel { background: var(--scope-bg-sel, rgba(91, 149, 255, 0.42)); box-shadow: 0 0 0 1px var(--scope, var(--accent)); }
+.tg-bar { left: 2px; top: 2px; bottom: 2px; width: 4px; }
 .tg-block-head { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; min-width: 0; }
 .tg-block-head .badge.compact { margin-left: 0; }
 .tg-block-time { color: var(--text-dim); font-variant-numeric: tabular-nums; line-height: 14px; }
