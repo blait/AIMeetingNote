@@ -94,7 +94,7 @@ h3 { font-size: 13px; margin: 0; text-transform: uppercase; letter-spacing: 0.05
   text-align: center;
   padding: 24px;
 }
-.landing .logo.big { font-size: 44px; }
+.landing .logo.big { width: 64px; height: 64px; }
 .landing p { max-width: 400px; }
 
 /* ---------------------------------------------------------------- app shell */
@@ -115,8 +115,10 @@ h3 { font-size: 13px; margin: 0; text-transform: uppercase; letter-spacing: 0.05
   flex-shrink: 0;
 }
 .brand { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
-.brand strong { font-size: 15px; letter-spacing: -0.01em; }
-.brand .logo { font-size: 17px; }
+.brand strong { font-size: 15px; }
+.brand .logo { width: 24px; height: 24px; display: block; }
+/* The name is set in capitals and spaced out a little, as a wordmark. */
+.wordmark { letter-spacing: 0.12em; font-weight: 700; }
 .topbar-right { display: flex; align-items: center; gap: 8px; margin-left: auto; flex-shrink: 0; }
 
 /* Overflow menu: keeps admin and logout from competing with the record button. */

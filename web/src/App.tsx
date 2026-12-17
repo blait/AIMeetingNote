@@ -247,8 +247,8 @@ export function App({ config }: { config: AppConfig }) {
   if (!auth.isAuthenticated) {
     return (
       <div className="center landing">
-        <div className="logo big">📝</div>
-        <h1>미팅 노트</h1>
+        <img className="logo big" src="/monolith.svg" alt="" />
+        <h1 className="wordmark">MONOLITH</h1>
         <p className="muted">회의를 녹음하면 전사하고 미팅노트를 만들어 드립니다.</p>
         <button className="primary big" onClick={() => void auth.signinRedirect()}>
           로그인
@@ -261,8 +261,8 @@ export function App({ config }: { config: AppConfig }) {
     <div className="app">
       <header className="topbar">
         <div className="brand">
-          <span className="logo">📝</span>
-          <strong>미팅 노트</strong>
+          <img className="logo" src="/monolith.svg" alt="" />
+          <strong className="wordmark">MONOLITH</strong>
         </div>
 
         {/* Recording is the one action worth emphasising, so it sits in the header. */}
