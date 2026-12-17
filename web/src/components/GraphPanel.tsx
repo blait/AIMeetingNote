@@ -229,7 +229,7 @@ export function GraphPanel({ scopes, onOpenMeeting, onClose }: Props) {
           <button className="ghost small back" onClick={onClose}>
             ‹ 회의로 돌아가기
           </button>
-          <h2>관계 그래프</h2>
+          <h2 className="wordmark">SEMANTIC LAYER</h2>
         </div>
       </div>
       <p className="muted small graph-lead">
@@ -292,7 +292,7 @@ export function GraphPanel({ scopes, onOpenMeeting, onClose }: Props) {
             <svg
               ref={svgRef}
               role="img"
-              aria-label="관계 그래프"
+              aria-label="SEMANTIC LAYER 그래프"
               onWheel={(e) => {
                 const rect = svgRef.current!.getBoundingClientRect();
                 const mx = e.clientX - rect.left, my = e.clientY - rect.top;

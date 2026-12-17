@@ -289,7 +289,7 @@ export function App({ config }: { config: AppConfig }) {
             }}
             title="회의에서 뽑은 고객사·일정·이슈·대응의 관계"
           >
-            관계 그래프
+            SEMANTIC LAYER
           </button>
           <button
             className={`ghost ${showCalendar ? 'on' : ''}`}
