@@ -1,13 +1,15 @@
 /**
  * User administration, visible only to members of the `admins` group.
  *
- * Self-signup is deliberately off, so this is how people get accounts: an admin
- * creates one and hands over the temporary password directly. Email was tried and
+ * Self-signup is deliberately off, so accounts are created here or through the
+ * invite panel, which any team member can use for their own teams; whoever creates
+ * one hands over the temporary password directly. Email was tried and
  * abandoned — see lib/users.ts for why none of it reached the recipient.
  */
 import { useEffect, useState } from 'react';
 import { api } from '../api';
 import type { ManagedUser } from '../api';
+import { Handover } from './Handover';
 
 interface Props {
   /** The signed-in admin, so the UI can avoid offering self-destructive actions. */
@@ -141,48 +143,7 @@ export function AdminPanel({ currentEmail, onClose, onChanged }: Props) {
       </form>
 
       {handover && (
-        <div className="handover">
-          <strong>계정이 만들어졌습니다. 아래 정보를 본인에게 전달하세요.</strong>
-          <p className="muted small">
-            임시 비밀번호는 저장되지 않으므로 이 창을 닫으면 다시 볼 수 없습니다. 첫 로그인 때
-            본인이 새 비밀번호를 정하게 됩니다. 7일 안에 로그인해야 합니다.
-          </p>
-          <div className="ho-row">
-            <span className="ho-label">주소</span>
-            <code>{window.location.origin}</code>
-          </div>
-          <div className="ho-row">
-            <span className="ho-label">아이디</span>
-            <code>{handover.email}</code>
-          </div>
-          <div className="ho-row">
-            <span className="ho-label">임시 비밀번호</span>
-            <code className="ho-secret">{handover.password}</code>
-          </div>
-          <div className="cf-actions">
-            <button
-              className="primary small"
-              onClick={() =>
-                void navigator.clipboard.writeText(
-                  [
-                    '미팅 노트에 초대되었습니다.',
-                    '',
-                    `주소: ${window.location.origin}`,
-                    `아이디: ${handover.email}`,
-                    `임시 비밀번호: ${handover.password}`,
-                    '',
-                    '첫 로그인 시 새 비밀번호를 정하게 됩니다. 7일 안에 로그인해 주세요.',
-                  ].join('\n'),
-                )
-              }
-            >
-              안내문 전체 복사
-            </button>
-            <button className="ghost small" onClick={() => setHandover(undefined)}>
-              닫기
-            </button>
-          </div>
-        </div>
+        <Handover email={handover.email} password={handover.password} onClose={() => setHandover(undefined)} />
       )}
 
       <h3>사용자 {users.length}명</h3>

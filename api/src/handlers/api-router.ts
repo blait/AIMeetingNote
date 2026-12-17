@@ -21,9 +21,11 @@ import {
   deleteMeeting,
   deleteShares,
   getMeeting,
+  getPreferences,
   keys,
   listMeetingsForTeams,
   putMeeting,
+  putPreferences,
   reclaimRecording,
   registerTeam,
   reindexShares,
@@ -141,10 +143,13 @@ export const handler = async (event: FunctionUrlEvent): Promise<Reply> => {
     const caller = await withLiveIdentity(await authenticate(event.headers));
 
     if (method === 'GET' && path === '/session') return await sessionRoute(caller);
+    if (method === 'GET' && path === '/preferences') return json(200, await getPreferences(caller.sub));
+    if (method === 'PUT' && path === '/preferences') return await savePreferencesRoute(caller, event);
     if (method === 'POST' && path === '/password') return await changePasswordRoute(caller, event);
     if (path === '/mcp-keys' || path.startsWith('/mcp-keys/')) return await mcpKeysRoute(caller, method, path, event);
     if (method === 'GET' && path === '/meetings') return await listRoute(caller, query);
     if (method === 'POST' && path === '/uploads') return await createUpload(caller, event);
+    if (method === 'POST' && path === '/invitations') return await invitationRoute(caller, event);
 
     // Everything below manages users, so it is admin-only.
     if (path === '/admin/users' || path.startsWith('/admin/users/')) {
@@ -339,6 +344,56 @@ async function mcpKeysRoute(
 }
 
 /** What the SPA needs to render itself: identity, teams, and admin status. */
+/**
+ * Invites someone into one of the caller's own teams. Open to every signed-in user;
+ * the bounds are what keep that safe. Only a team the caller already belongs to —
+ * an admin may name any team, as in user management. Never admin rights. Never an
+ * existing account: `inviteUser` refuses an email that is already registered, so
+ * nobody's password or groups can be touched this way.
+ */
+async function invitationRoute(caller: Caller, event: FunctionUrlEvent): Promise<Reply> {
+  const body = parseBody<{ email?: string; teamId?: string }>(event);
+  if (!body.email || !body.teamId) throw new BadRequest('email and teamId are required');
+  const teamId = body.teamId.trim().toLowerCase();
+  const ownTeams = caller.teams.filter((t) => !t.startsWith(PERSONAL_TEAM_PREFIX));
+  if (!caller.isAdmin && !ownTeams.includes(teamId)) {
+    throw new Forbidden('본인이 속한 팀으로만 초대할 수 있습니다');
+  }
+  const user = await inviteUser({ email: body.email, teamId });
+  // Makes the team visible to the scheduled reaper, as the admin route does.
+  await registerTeam(teamId);
+  // Who let whom in is worth being able to answer later; the invitee is in Cognito.
+  console.log(`Invitation: invitedBy=${caller.sub} team=${teamId}`);
+  return json(201, { user });
+}
+
+/** What a scope id may look like: a team id as `users.ts` creates them, or 나만 보기. */
+const SCOPE_ID = /^(personal|[a-z0-9][a-z0-9-]{1,30})$/;
+const HEX_COLOR = /^#[0-9a-f]{6}$/;
+/** Far more scopes than anyone has; only there so the item stays small. */
+const MAX_SCOPE_COLORS = 100;
+
+/** Replaces the caller's scope colours with the map given. */
+async function savePreferencesRoute(caller: Caller, event: FunctionUrlEvent): Promise<Reply> {
+  const body = parseBody<{ scopeColors?: unknown }>(event);
+  const raw = body.scopeColors;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new BadRequest('scopeColors must be an object of scope id → #rrggbb');
+  }
+  const entries = Object.entries(raw as Record<string, unknown>);
+  if (entries.length > MAX_SCOPE_COLORS) throw new BadRequest(`At most ${MAX_SCOPE_COLORS} scope colours`);
+  const scopeColors: Record<string, string> = {};
+  for (const [scope, color] of entries) {
+    if (!SCOPE_ID.test(scope)) throw new BadRequest(`Not a scope id: ${scope.slice(0, 40)}`);
+    if (typeof color !== 'string' || !HEX_COLOR.test(color.toLowerCase())) {
+      throw new BadRequest(`Colour for ${scope} must be #rrggbb`);
+    }
+    scopeColors[scope] = color.toLowerCase();
+  }
+  await putPreferences(caller.sub, { scopeColors });
+  return json(200, { scopeColors });
+}
+
 async function sessionRoute(caller: Caller): Promise<Reply> {
   // Live, not from the token: a team added after sign-in is missing from the
   // token, and the user would otherwise have to log out to see it.

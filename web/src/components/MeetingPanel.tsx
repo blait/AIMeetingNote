@@ -20,6 +20,8 @@ interface Props {
   meeting: MeetingSummary;
   /** True on a shared calendar, where "who uploaded this" is worth showing. */
   showOwner?: boolean;
+  /** Scope id → colour, so the badges match the list. */
+  scopeColors?: Record<string, string>;
   /** The signed-in user, for deciding who may reassign the team. */
   session?: Session;
   onChanged: () => void;
@@ -52,6 +54,7 @@ export const MeetingPanel = memo(function MeetingPanel({
   meeting,
   showOwner,
   session,
+  scopeColors,
   onChanged,
   onClose,
 }: Props) {
@@ -278,11 +281,13 @@ export const MeetingPanel = memo(function MeetingPanel({
           <div className="meta scope-row">
             {isPrivate ? (
               <span className="scope private" title="나만 볼 수 있습니다">
+                <span className="scope-dot" style={{ background: scopeColors?.personal }} />
                 🔒 나만 보기
               </span>
             ) : (
               sharedTeams.map((t) => (
                 <span key={t} className="scope shared" title={`${t} 팀원 모두가 볼 수 있습니다`}>
+                  <span className="scope-dot" style={{ background: scopeColors?.[t] }} />
                   👥 {t}
                 </span>
               ))
@@ -311,6 +316,7 @@ export const MeetingPanel = memo(function MeetingPanel({
                         )
                       }
                     />
+                    <span className="scope-dot" style={{ background: scopeColors?.[t] }} />
                     <span>👥 {t} 팀 전체</span>
                   </label>
                 ))}
@@ -323,6 +329,7 @@ export const MeetingPanel = memo(function MeetingPanel({
                     // Clearing every team means private; the two cannot combine.
                     onChange={() => setTeamDraft([])}
                   />
+                  <span className="scope-dot" style={{ background: scopeColors?.personal }} />
                   <span>🔒 나만 보기 (공유 안 함)</span>
                 </label>
                 <div className="cf-actions">

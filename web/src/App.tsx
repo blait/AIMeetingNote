@@ -13,10 +13,15 @@ import { CaptureBar } from './components/CaptureBar';
 import { PendingRecordings } from './components/PendingRecordings';
 import { AdminPanel } from './components/AdminPanel';
 import { AgentKeysPanel } from './components/AgentKeysPanel';
+import { InvitePanel } from './components/InvitePanel';
+import { knownScopes, resolveColors } from './scopes';
 import { PasswordDialog } from './components/PasswordDialog';
 import { isTerminal } from './components/StatusBadge';
 
 const VIEW_LABELS: Record<ViewMode, string> = { day: '일', week: '주', month: '월' };
+
+/** The list's scope filter is a view choice for this device, not an account setting. */
+const SCOPE_FILTER_KEY = 'meeting-stt:scope-filter';
 
 /** How far back the list reaches. Wide enough that "recent" is always populated. */
 const LIST_WINDOW_DAYS = 180;
@@ -68,6 +73,14 @@ export function App({ config }: { config: AppConfig }) {
   const [activeSessionId, setActiveSessionId] = useState<string>();
   const [showAdmin, setShowAdmin] = useState(false);
   const [showAgents, setShowAgents] = useState(false);
+  const [showInvite, setShowInvite] = useState(false);
+  const [savedColors, setSavedColors] = useState<Record<string, string>>({});
+  const [scopeFilter, setScopeFilterState] = useState(() => localStorage.getItem(SCOPE_FILTER_KEY) ?? '');
+  const setScopeFilter = useCallback((scope: string) => {
+    setScopeFilterState(scope);
+    if (scope) localStorage.setItem(SCOPE_FILTER_KEY, scope);
+    else localStorage.removeItem(SCOPE_FILTER_KEY);
+  }, []);
   const [showMenu, setShowMenu] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
 
@@ -89,12 +102,13 @@ export function App({ config }: { config: AppConfig }) {
       if (showPassword) setShowPassword(false);
       else if (showAdmin) setShowAdmin(false);
       else if (showAgents) setShowAgents(false);
+      else if (showInvite) setShowInvite(false);
       else if (showMenu) setShowMenu(false);
       else if (showCalendar) setShowCalendar(false);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [showPassword, showAdmin, showAgents, showMenu, showCalendar]);
+  }, [showPassword, showAdmin, showAgents, showInvite, showMenu, showCalendar]);
 
   // What agents connect to. From the configured origin rather than the page's, so
   // a local dev server does not hand out its own address.
@@ -133,7 +147,21 @@ export function App({ config }: { config: AppConfig }) {
   useEffect(() => {
     if (!auth.isAuthenticated) return;
     void api.session().then(setSession).catch(() => undefined);
+    // Colours are decoration: without them the defaults apply, so a failure is quiet.
+    void api
+      .preferences()
+      .then((p) => setSavedColors(p.scopeColors))
+      .catch(() => undefined);
   }, [auth.isAuthenticated]);
+
+  const scopes = useMemo(() => knownScopes(session?.teams ?? [], meetings), [session?.teams, meetings]);
+  const scopeColors = useMemo(() => resolveColors(scopes, savedColors), [scopes, savedColors]);
+  // A remembered filter for a scope that is gone would hide everything for no visible reason.
+  const activeScopeFilter = scopes.includes(scopeFilter) ? scopeFilter : '';
+  const saveColors = useCallback(async (colors: Record<string, string>) => {
+    const saved = await api.savePreferences({ scopeColors: colors });
+    setSavedColors(saved.scopeColors);
+  }, []);
 
   // Poll only while something is still processing, then stop.
   const hasActiveWork = useMemo(() => meetings.some((m) => !isTerminal(m.status)), [meetings]);
@@ -275,17 +303,33 @@ export function App({ config }: { config: AppConfig }) {
                     onClick={() => {
                       setShowAgents(!showAgents);
                       setShowAdmin(false);
+                      setShowInvite(false);
                       setShowMenu(false);
                     }}
                   >
                     AI 에이전트 연결{showAgents ? ' 닫기' : ''}
                   </button>
+                  {/* Anyone in a team may invite into it; with no team there is nowhere to invite to. */}
+                  {(session?.teams.length ?? 0) > 0 && (
+                    <button
+                      className={showInvite ? 'on' : ''}
+                      onClick={() => {
+                        setShowInvite(!showInvite);
+                        setShowAgents(false);
+                        setShowAdmin(false);
+                        setShowMenu(false);
+                      }}
+                    >
+                      사용자 초대{showInvite ? ' 닫기' : ''}
+                    </button>
+                  )}
                   {session?.isAdmin && (
                     <button
                       className={showAdmin ? 'on' : ''}
                       onClick={() => {
                         setShowAdmin(!showAdmin);
                         setShowAgents(false);
+                        setShowInvite(false);
                         setShowMenu(false);
                       }}
                     >
@@ -387,11 +431,18 @@ export function App({ config }: { config: AppConfig }) {
           query={query}
           onQueryChange={setQuery}
           onSelect={(m) => setSelectedId(m.meetingId)}
+          scopes={scopes}
+          colors={scopeColors}
+          scopeFilter={activeScopeFilter}
+          onScopeFilterChange={setScopeFilter}
+          onSaveColors={saveColors}
         />
 
         <section className="reader">
           {showAgents ? (
             <AgentKeysPanel mcpUrl={mcpUrl} onClose={() => setShowAgents(false)} />
+          ) : showInvite && session ? (
+            <InvitePanel teams={session.teams} onClose={() => setShowInvite(false)} />
           ) : showAdmin && session?.isAdmin ? (
             <AdminPanel
               currentEmail={session.email}
@@ -403,6 +454,7 @@ export function App({ config }: { config: AppConfig }) {
               meeting={selected}
               showOwner={!session?.isPersonal}
               session={session}
+              scopeColors={scopeColors}
               onChanged={refresh}
               // Stable across renders, so polling cannot re-render the panel through
               // a fresh closure on every pass.

@@ -554,3 +554,28 @@ export async function reclaimRecording(
     }),
   );
 }
+
+/**
+ * One user's display settings. Nothing in here affects what anyone may read: a
+ * colour for a team the user is not in reveals nothing and grants nothing.
+ */
+export interface Preferences {
+  /** Scope id (a team id, or `personal` for 나만 보기) → `#rrggbb`. */
+  scopeColors: Record<string, string>;
+}
+
+const preferencesKey = (sub: string) => ({ pk: `USER#${sub}`, sk: 'PREFS' as const });
+
+export async function getPreferences(sub: string): Promise<Preferences> {
+  const res = await doc.send(new GetCommand({ TableName: TABLE, Key: preferencesKey(sub) }));
+  return { scopeColors: (res.Item?.scopeColors as Record<string, string> | undefined) ?? {} };
+}
+
+export async function putPreferences(sub: string, prefs: Preferences): Promise<void> {
+  await doc.send(
+    new PutCommand({
+      TableName: TABLE,
+      Item: { ...preferencesKey(sub), ...prefs, updatedAt: new Date().toISOString() },
+    }),
+  );
+}

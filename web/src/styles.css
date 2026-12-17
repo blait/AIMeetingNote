@@ -344,20 +344,75 @@ h3 { font-size: 13px; margin: 0; text-transform: uppercase; letter-spacing: 0.05
   text-align: left;
   background: transparent;
   border: 1px solid transparent;
-  border-left: 3px solid transparent;
   border-radius: var(--radius-sm);
+  /* Room for the scope bar. */
+  position: relative;
+  padding-left: 13px;
 }
 .mlist-item:hover { background: var(--surface-2); }
 .mlist-item.sel {
   background: var(--accent-dim);
   border-color: rgba(91, 149, 255, 0.35);
-  border-left-color: var(--accent);
 }
-.mlist-item.s-done { border-left-color: rgba(70, 185, 90, 0.5); }
-.mlist-item.s-failed { border-left-color: var(--failed); }
-.mlist-item.s-transcribing,
-.mlist-item.s-summarizing,
-.mlist-item.s-pending_upload { border-left-color: var(--working); }
+/*
+ * The left edge says who can read the meeting: one band per sharing scope, in the
+ * scope's colour. Status has its own badge in the row, so the edge no longer
+ * repeats it.
+ */
+.mi-bar {
+  position: absolute;
+  left: 3px;
+  top: 6px;
+  bottom: 6px;
+  width: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  border-radius: 2px;
+  overflow: hidden;
+}
+.mi-bar i { flex: 1; }
+.mi-scopes { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; margin-left: auto; min-width: 0; }
+.mi-scope {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+.scope-dot {
+  display: inline-block;
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+/* Scope filter and colour editor, under the search box. */
+.mlist-scope { display: flex; align-items: center; gap: 6px; margin-top: 7px; }
+.mlist-scope select { flex: 1; min-width: 0; font-size: 12.5px; padding: 4px 8px; }
+.scope-colors {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.scope-colors label { display: flex; align-items: center; gap: 9px; font-size: 13px; cursor: pointer; }
+.scope-colors input[type='color'] {
+  width: 28px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  background: none;
+  cursor: pointer;
+}
 
 .mi-top { display: flex; align-items: center; gap: 7px; }
 .mi-time { font-size: 12px; font-variant-numeric: tabular-nums; color: var(--text-dim); font-weight: 600; }
@@ -1023,6 +1078,8 @@ button.back { margin-bottom: 8px; padding-left: 4px; }
   border-radius: var(--radius);
 }
 .scope-pick p { margin: 0 0 2px; }
+/* Left-aligned rows, so the checkboxes line up in one column. */
+.scope-pick { align-items: stretch; text-align: left; }
 .scope-pick label { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
 .scope-pick label input { flex: 0 0 auto; }
 /* Private is mutually exclusive with sharing, so it is set apart. */

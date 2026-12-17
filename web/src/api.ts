@@ -45,6 +45,12 @@ export interface ManagedUser {
   isAdmin: boolean;
 }
 
+/** Display settings that follow the user from device to device. */
+export interface Preferences {
+  /** Scope id (a team id, or `personal` for 나만 보기) → `#rrggbb`. */
+  scopeColors: Record<string, string>;
+}
+
 /** One speaker's continuous stretch of speech. */
 export interface Turn {
   speaker: string;
@@ -299,6 +305,24 @@ export const api = {
     asAdmin?: boolean;
   }): Promise<{ user: ManagedUser & { temporaryPassword: string } }> {
     return asJson(await request('/admin/users', { method: 'POST', body: args }));
+  },
+
+  /**
+   * Invites someone into one of the caller's own teams. Open to everyone, unlike
+   * `inviteUser`, and bounded accordingly: no admin rights, no new teams.
+   */
+  async invite(args: { email: string; teamId: string }): Promise<{ user: ManagedUser & { temporaryPassword: string } }> {
+    return asJson(await request('/invitations', { method: 'POST', body: args }));
+  },
+
+  /** The signed-in user's own display settings. */
+  async preferences(): Promise<Preferences> {
+    return asJson(await request('/preferences'));
+  },
+
+  /** Replaces the user's scope colours with the map given. */
+  async savePreferences(prefs: Preferences): Promise<Preferences> {
+    return asJson(await request('/preferences', { method: 'PUT', body: prefs }));
   },
 
   /** Issues a fresh temporary password for a user who has not signed in yet. */
