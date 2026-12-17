@@ -185,6 +185,21 @@ export function App({ config }: { config: AppConfig }) {
 
   const clearSelection = useCallback(() => setSelectedId(undefined), []);
 
+  /**
+   * Opens a meeting from the list or the calendar.
+   *
+   * The reader shows the first open panel — agent keys, invite, user management —
+   * before any meeting, so choosing a meeting while one was open changed the
+   * selection behind it and looked like nothing happened. Choosing a meeting is
+   * a request to read it, so the panels close.
+   */
+  const openMeeting = useCallback((m: MeetingSummary) => {
+    setSelectedId(m.meetingId);
+    setShowAgents(false);
+    setShowInvite(false);
+    setShowAdmin(false);
+  }, []);
+
   const selected = useMemo(
     () => meetings.find((m) => m.meetingId === selectedId),
     [meetings, selectedId],
@@ -407,7 +422,7 @@ export function App({ config }: { config: AppConfig }) {
               days={calendarDays}
               meetings={calendarMeetings}
               selectedId={selectedId}
-              onSelect={(m) => setSelectedId(m.meetingId)}
+              onSelect={openMeeting}
               onOpenDay={(dayKey) => {
                 setAnchorDay(dayKey);
                 setMode('day');
@@ -418,7 +433,7 @@ export function App({ config }: { config: AppConfig }) {
               days={calendarDays}
               meetings={calendarMeetings}
               selectedId={selectedId}
-              onSelect={(m) => setSelectedId(m.meetingId)}
+              onSelect={openMeeting}
             />
           )}
         </section>
@@ -430,7 +445,7 @@ export function App({ config }: { config: AppConfig }) {
           selectedId={selectedId}
           query={query}
           onQueryChange={setQuery}
-          onSelect={(m) => setSelectedId(m.meetingId)}
+          onSelect={openMeeting}
           scopes={scopes}
           colors={scopeColors}
           scopeFilter={activeScopeFilter}
