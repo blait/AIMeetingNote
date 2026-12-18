@@ -1295,3 +1295,10 @@ button.danger { color: #ff6b6b; }
   .todo-detail { padding: 0 10px 10px 10px; }
   .todo-toast { left: 10px; right: 10px; transform: none; bottom: 14px; }
 }
+
+/* iOS zooms into any field whose text is under 16px when it gets focus, and the page
+   stays zoomed. 16px everywhere on touch screens stops that without disabling
+   pinch-zoom. `!important` because components set smaller sizes more specifically. */
+@media (max-width: 700px), (hover: none) and (pointer: coarse) {
+  input, select, textarea, [contenteditable='true'], .bn-wrap .bn-editor { font-size: 16px !important; }
+}
