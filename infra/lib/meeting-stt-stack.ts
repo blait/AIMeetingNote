@@ -912,6 +912,9 @@ export class MeetingSttStack extends cdk.Stack {
       distribution,
       distributionPaths: ['/*'],
       prune: true,
+      // The Mac installer is published separately (desktop/macos/publish.py);
+      // excluded files are neither uploaded nor pruned, so a site deploy keeps it.
+      exclude: ['downloads/*'],
     });
 
     // --------------------------------------------------------------- outputs
@@ -921,6 +924,7 @@ export class MeetingSttStack extends cdk.Stack {
     new cdk.CfnOutput(this, 'CognitoDomain', { value: userPoolDomain.baseUrl() });
     new cdk.CfnOutput(this, 'DataBucket', { value: dataBucket.bucketName });
     new cdk.CfnOutput(this, 'SiteBucket', { value: siteBucket.bucketName });
+    new cdk.CfnOutput(this, 'DistributionId', { value: distribution.distributionId });
     new cdk.CfnOutput(this, 'TableName', { value: table.tableName });
     new cdk.CfnOutput(this, 'ApiFunctionUrl', {
       value: apiUrl.url,

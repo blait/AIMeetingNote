@@ -1302,3 +1302,13 @@ button.danger { color: #ff6b6b; }
 @media (max-width: 700px), (hover: none) and (pointer: coarse) {
   input, select, textarea, [contenteditable='true'], .bn-wrap .bn-editor { font-size: 16px !important; }
 }
+
+/* ---------------------------------------------------------------- Mac app dialog */
+.mac-dialog { max-width: 480px; }
+.mac-download {
+  display: flex; flex-direction: column; gap: 2px; margin: 14px 0 6px; padding: 12px 16px;
+  border-radius: var(--radius-sm); background: var(--btn); border: 1px solid var(--btn-edge);
+  color: #fff; text-decoration: none; font-weight: 600;
+}
+.mac-download:hover { background: var(--btn-hover); }
+.mac-steps { margin: 12px 0; padding-left: 20px; display: flex; flex-direction: column; gap: 8px; font-size: 13.5px; color: var(--text-dim); }

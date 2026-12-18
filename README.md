@@ -174,10 +174,16 @@
 브라우저 대신 독(Dock)에 둔 앱으로 쓸 수 있다. 사이트를 macOS 자체 WebKit 창에 띄우는 작은 앱(설치 파일
 약 190KB, Apple Silicon·Intel 공용)이고, 기능은 웹과 같다 — 화면을 고치면 앱도 바로 바뀐다.
 
+- **받는 곳:** 사이트 오른쪽 위 「⋯ → Mac 앱 받기」. 버전·크기와 설치 방법이 함께 나온다(Mac 앱 안에서는 이 메뉴가 숨는다).
+- **새 버전 올리기:** `Info.plist`의 `CFBundleShortVersionString`을 올리고 빌드한 뒤 게시한다.
+
 ```bash
-SITE_URL=https://<배포 도메인> desktop/macos/build.sh     # → desktop/macos/dist/MONOLITH-1.0.0.dmg
+SITE_URL=https://<배포 도메인> desktop/macos/build.sh     # → desktop/macos/dist/MONOLITH-<버전>.dmg
+.venv/bin/python desktop/macos/publish.py               # 사이트의 /downloads/ 에 올리고 mac.json 갱신
 ```
 
+  설치 파일은 사이트 버킷의 `downloads/` 아래에 있고, 사이트 배포는 이 경로를 건드리지 않는다(`exclude`).
+  사이트의 다른 정적 파일처럼 로그인 없이 받을 수 있다 — 안에 든 것은 사이트 주소뿐이다.
 - dmg를 열어 MONOLITH를 「응용 프로그램」으로 끌어 넣는다. 처음 녹음할 때 마이크 권한을 묻는다.
 - Apple 공증을 받지 않은 앱이라, 다른 Mac에서 내려받은 사본은 처음 열 때 막힌다. 시스템 설정 →
   개인정보 보호 및 보안 → 「그래도 열기」를 한 번 누르면 된다.

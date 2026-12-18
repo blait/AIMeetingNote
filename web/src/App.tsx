@@ -17,6 +17,7 @@ import { InvitePanel } from './components/InvitePanel';
 import { GraphPanel } from './components/GraphPanel';
 import { TaskCalendar } from './components/TaskCalendar';
 import { TodoPanel } from './components/TodoPanel';
+import { MacAppDialog } from './components/MacAppDialog';
 import { knownScopes, resolveColors } from './scopes';
 import { PasswordDialog } from './components/PasswordDialog';
 import { isTerminal } from './components/StatusBadge';
@@ -99,6 +100,9 @@ export function App({ config }: { config: AppConfig }) {
   }, []);
   const [showMenu, setShowMenu] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
+  const [showMacApp, setShowMacApp] = useState(false);
+  /** Inside the Mac app itself there is nothing to download. */
+  const inMacApp = typeof navigator !== 'undefined' && navigator.userAgent.includes('MONOLITH-Mac');
 
   // The calendar is a date picker, opened when wanted, not the default surface:
   // the common task is reading the note of a meeting that just finished.
@@ -116,6 +120,7 @@ export function App({ config }: { config: AppConfig }) {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (showPassword) setShowPassword(false);
+      else if (showMacApp) setShowMacApp(false);
       else if (showAdmin) setShowAdmin(false);
       else if (showAgents) setShowAgents(false);
       else if (showInvite) setShowInvite(false);
@@ -126,7 +131,7 @@ export function App({ config }: { config: AppConfig }) {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [showPassword, showAdmin, showAgents, showInvite, showGraph, showTodo, showMenu, showCalendar]);
+  }, [showPassword, showMacApp, showAdmin, showAgents, showInvite, showGraph, showTodo, showMenu, showCalendar]);
 
   /** Tasks are fetched when the list or the calendar's task tab is opened, and kept while edited. */
   const loadTasks = useCallback(async () => {
@@ -389,6 +394,16 @@ export function App({ config }: { config: AppConfig }) {
                   >
                     비밀번호 변경
                   </button>
+                  {!inMacApp && (
+                    <button
+                      onClick={() => {
+                        setShowMacApp(true);
+                        setShowMenu(false);
+                      }}
+                    >
+                      Mac 앱 받기
+                    </button>
+                  )}
                   <button
                     className={showAgents ? 'on' : ''}
                     onClick={() => {
@@ -451,6 +466,7 @@ export function App({ config }: { config: AppConfig }) {
       </header>
 
       {showPassword && <PasswordDialog onClose={() => setShowPassword(false)} />}
+      {showMacApp && <MacAppDialog onClose={() => setShowMacApp(false)} />}
 
       {error && (
         <div className="alert error">
