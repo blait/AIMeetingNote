@@ -8,6 +8,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api';
 import type { AgentKey } from '../api';
+import { LinesSkeleton } from './Skeleton';
 
 const LIFETIMES = [30, 90, 365] as const;
 
@@ -208,7 +209,7 @@ export function AgentKeysPanel({ mcpUrl, onClose }: { mcpUrl: string; onClose: (
 
       <h3>발급한 키 {keys ? `${keys.length}개` : ''}</h3>
       {keys === undefined ? (
-        <p className="muted">불러오는 중…</p>
+        <LinesSkeleton lines={3} label="연결 키를 불러오는 중" />
       ) : keys.length === 0 ? (
         <p className="muted small">아직 발급한 키가 없습니다.</p>
       ) : (

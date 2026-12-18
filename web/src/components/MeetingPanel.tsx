@@ -1,5 +1,6 @@
 /** Detail panel: transcript, generated note, speaker naming, and schedule edits. */
 import { lazy, memo, Suspense, useEffect, useState } from 'react';
+import { NoteSkeleton, TranscriptSkeleton } from './Skeleton';
 import { api, ApiError } from '../api';
 import type { MeetingSummary, Session, TurnsResponse } from '../api';
 import { formatDuration, fromLocalInputValue, kstDateTime, toLocalInputValue } from '../time';
@@ -524,7 +525,7 @@ export const MeetingPanel = memo(function MeetingPanel({
           </>
         ) : tab === 'note' ? (
           note === undefined ? (
-            <p className="muted">불러오는 중…</p>
+            <NoteSkeleton />
           ) : editingNote ? (
             <div className="note-editor">
               <div className="ne-bar">
@@ -562,7 +563,7 @@ export const MeetingPanel = memo(function MeetingPanel({
                   취소
                 </button>
               </div>
-              <Suspense fallback={<p className="muted small">편집기를 불러오는 중…</p>}>
+              <Suspense fallback={<NoteSkeleton />}>
                 <NoteEditor markdown={noteDraft} onChange={setNoteDraft} />
               </Suspense>
             </div>
@@ -570,7 +571,7 @@ export const MeetingPanel = memo(function MeetingPanel({
             <Markdown source={note} />
           )
         ) : turns === undefined ? (
-          <p className="muted">불러오는 중…</p>
+          <TranscriptSkeleton />
         ) : (
           <ChatTranscript
             turns={turns.turns}

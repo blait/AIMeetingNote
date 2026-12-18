@@ -15,6 +15,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import type { GraphEdge, GraphNode, GraphResponse } from '../api';
 import { scopeLabel } from '../scopes';
+import { GraphSkeleton } from './Skeleton';
 
 interface Props {
   /** Scopes the user may filter to, as in the meeting list. */
@@ -278,7 +279,7 @@ export function GraphPanel({ scopes, onOpenMeeting, onClose }: Props) {
       <div className="graph-body">
         <div className="graph-canvas">
           {loading ? (
-            <div className="empty">불러오는 중…</div>
+            <GraphSkeleton />
           ) : laid.nodes.length === 0 && mode.kind === 'search' ? (
             <div className="empty">
               <p>‘{query.trim()}’에 맞는 대상이 없습니다.</p>

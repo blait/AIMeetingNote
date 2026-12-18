@@ -13,6 +13,7 @@ import { scopeLabel, scopesOf } from '../scopes';
 import { formatDuration, kstDayKey, kstTime, kstToday } from '../time';
 import { ScopeBar } from './ScopeBar';
 import { StatusBadge } from './StatusBadge';
+import { ListSkeleton } from './Skeleton';
 
 interface Props {
   meetings: MeetingSummary[];
@@ -31,6 +32,8 @@ interface Props {
   onSaveColors: (colors: Record<string, string>) => Promise<void>;
   /** How far back the list reaches; the full-text search looks just as far. */
   windowDays: number;
+  /** The first load is still under way: show placeholders, not "no meetings". */
+  loading?: boolean;
 }
 
 /** Waits this long after the last keystroke before asking the server. */
@@ -104,6 +107,7 @@ export function MeetingList({
   onScopeFilterChange,
   onSaveColors,
   windowDays,
+  loading,
 }: Props) {
   /** The colour editor's working copy; undefined while it is closed. */
   const [draft, setDraft] = useState<Record<string, string>>();
@@ -322,7 +326,9 @@ export function MeetingList({
           )
         ) : null}
 
-        {!ranked && total === 0 && (
+        {loading && !trimmed && <ListSkeleton />}
+
+        {!loading && !ranked && total === 0 && (
           <p className="muted mlist-empty">
             {query.trim()
               ? '검색 결과가 없습니다.'

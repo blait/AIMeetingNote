@@ -18,6 +18,7 @@ import { GraphPanel } from './components/GraphPanel';
 import { TaskCalendar } from './components/TaskCalendar';
 import { TodoPanel } from './components/TodoPanel';
 import { MacAppDialog } from './components/MacAppDialog';
+import { MeetingSkeleton } from './components/Skeleton';
 import { knownScopes, resolveColors } from './scopes';
 import { PasswordDialog } from './components/PasswordDialog';
 import { isTerminal } from './components/StatusBadge';
@@ -575,6 +576,7 @@ export function App({ config }: { config: AppConfig }) {
           onScopeFilterChange={setScopeFilter}
           onSaveColors={saveColors}
           windowDays={LIST_WINDOW_DAYS}
+          loading={loading && meetings.length === 0}
         />
 
         <section className="reader">
@@ -634,7 +636,7 @@ export function App({ config }: { config: AppConfig }) {
               onClose={clearSelection}
             />
           ) : loading ? (
-            <div className="empty">불러오는 중…</div>
+            <MeetingSkeleton />
           ) : (
             <div className="empty">
               <h2>첫 회의를 기록해 보세요</h2>

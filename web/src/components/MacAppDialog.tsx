@@ -5,6 +5,7 @@
  * build is published (desktop/macos/publish.py).
  */
 import { useEffect, useState } from 'react';
+import { LinesSkeleton } from './Skeleton';
 
 interface MacRelease {
   version: string;
@@ -38,7 +39,7 @@ export function MacAppDialog({ onClose }: { onClose: () => void }) {
           Mac 모두 됩니다(macOS 13 이상).
         </p>
 
-        {release === undefined && <p className="muted">불러오는 중…</p>}
+        {release === undefined && <LinesSkeleton lines={2} label="설치 파일 정보를 불러오는 중" />}
         {release === null && <div className="alert error">아직 올라온 설치 파일이 없습니다.</div>}
         {release && (
           <a className="mac-download" href={release.file} download>

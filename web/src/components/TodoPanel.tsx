@@ -10,6 +10,7 @@ import { api } from '../api';
 import type { Task, TaskEdit } from '../api';
 import { scopeLabel, scopesOf } from '../scopes';
 import { NO_ACCOUNT, accountColors, dueLabel, fmtAt, groupByAccount } from '../tasks';
+import { TodoSkeleton } from './Skeleton';
 
 interface Props {
   tasks?: Task[];
@@ -132,7 +133,7 @@ export function TodoPanel({ tasks, loadError, scopes, ownScopes, onTasksChange, 
           <input type="checkbox" checked={showDone} onChange={(e) => setShowDone(e.target.checked)} />
           완료한 일 보기
         </label>
-        <span className="muted small">남은 일 {openCount}건</span>
+        {tasks && <span className="muted small">남은 일 {openCount}건</span>}
       </div>
 
       {error && <div className="alert error">{error}</div>}
@@ -162,7 +163,7 @@ export function TodoPanel({ tasks, loadError, scopes, ownScopes, onTasksChange, 
         ))}
       </datalist>
 
-      {!tasks && !loadError && <div className="empty">불러오는 중…</div>}
+      {!tasks && !loadError && <TodoSkeleton />}
       {tasks && groups.length === 0 && (
         <div className="empty">
           <p>{showDone || scope || account || period ? '조건에 맞는 할 일이 없습니다.' : '남은 할 일이 없습니다.'}</p>
