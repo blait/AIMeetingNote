@@ -1,9 +1,9 @@
 # MONOLITH
 
 회의 녹음을 전사해 한국어 미팅노트로 정리하고, 회의를 가로질러 검색·관계 그래프(ONTOLOGY)로 엮는
-웹 도구. AWS 서버리스로 동작하고, 퍼블릭 엔드포인트는 CloudFront 하나뿐이다.
+웹 도구. AWS 서버리스로 동작하고, 퍼블릭 엔드포인트는 CloudFront 
 
-## 아키텍처 한눈에
+## 아키텍처
 
 ![MONOLITH 인프라 아키텍처](docs/architecture.png)
 
