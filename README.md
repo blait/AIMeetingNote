@@ -1,7 +1,30 @@
-# AI Meeting Note
+# MONOLITH
 
-회의 녹음을 전사해 한국어 미팅노트로 정리하는 웹 도구. AWS 서버리스로 동작하고, 퍼블릭
-엔드포인트는 CloudFront 하나뿐이다.
+회의 녹음을 전사해 한국어 미팅노트로 정리하고, 회의를 가로질러 검색·관계 그래프(ONTOLOGY)로 엮는
+웹 도구. AWS 서버리스로 동작하고, 퍼블릭 엔드포인트는 CloudFront 하나뿐이다.
+
+## 아키텍처 한눈에
+
+![MONOLITH 인프라 아키텍처](docs/architecture.png)
+
+세 단으로 나뉜다. 그림의 원본은 [docs/architecture.html](docs/architecture.html)(브라우저로 열기).
+
+1. **요청 경로** — 브라우저와 AI 에이전트는 CloudFront 하나로만 들어온다. `/`는 S3의 정적 사이트,
+   `/api/*`는 ApiFn(Lambda Function URL), `/mcp`는 MCP 서버(Lambda Web Function)로 간다. 둘 다 OAC
+   서명 없이는 직접 호출할 수 없다. 로그인은 Cognito, 팀은 Cognito 그룹이고 매 요청 다시 확인한다.
+   회의 메타는 DynamoDB, 오디오·전사문·노트는 S3에 있다. 오디오는 브라우저가 S3로 직접 올린다.
+2. **녹음 처리 파이프라인** — S3에 오디오가 도착하면 EventBridge로 단계가 이어진다. Amazon
+   Transcribe가 먼저 전사하고, GPU 서버(EC2 g5.xlarge, NVIDIA Nemotron)가 SSM 명령으로 정밀 전사·화자
+   분리를 한다. SummarizeFn이 두 전사문을 Claude Opus 5.5(Bedrock)로 대조·보정하고 노트를 쓴다. GPU가
+   꺼져 있으면 Transcribe만으로 노트를 만들고, ReaperFn이 10분마다 멈춘 회의를 다시 시작한다.
+3. **지식·검색 계층** — 노트가 끝나면 비동기로 두 가지가 돈다. ExtractGraphFn이 대상·관계·근거를
+   뽑아 Neptune(RDF)에 넣고(나갈 길 없는 VPC 안, GraphFn만 접근), SearchIndexFn이 제목·노트·전사문을
+   문단으로 잘라 Titan 임베딩과 함께 OpenSearch Serverless에 넣는다. ApiFn과 MCP 서버는 그래프·검색을
+   읽을 때 항상 "그 사용자가 읽을 수 있는 회의 ID"를 먼저 정하고 그 ID로만 묻는다. 그래프와 색인에는
+   권한 정보가 없어서 공유·팀 변경이 다음 요청부터 바로 반영된다.
+
+자세한 구성(함수별 사양, 비용, 설계 이유)은 아래 [아키텍처](#아키텍처)와 [인프라 구성](#인프라-구성),
+측정 기록은 [docs/INFRASTRUCTURE.md](docs/INFRASTRUCTURE.md).
 
 두 개의 음성인식 엔진을 함께 돌리는 것이 이 프로젝트의 핵심이다 — NVIDIA Nemotron(음성 인식 +
 화자 분리)이 화자별 전사문을 만들고, Claude Opus 5.5가 그것을 Amazon Transcribe의 전사문과 대조해

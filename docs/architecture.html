@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="ko"><meta charset="utf-8"><title>MONOLITH 인프라 아키텍처</title>
+<style>
+  :root { --ink:#1b2333; --dim:#5b6577; --line:#8a93a3; --req:#2f6fd6; --pipe:#d9761c; --know:#118a6c; --read:#7a5bc7; }
+  body { margin:0; background:#f6f7f9; font-family: -apple-system, "Apple SD Gothic Neo", "Pretendard", "Noto Sans KR", sans-serif; color:var(--ink); }
+  svg text { font-family: inherit; }
+  .title { font-size:26px; font-weight:800; letter-spacing:.06em; }
+  .sub { font-size:13px; fill:var(--dim); }
+  .grp-label { font-size:13px; font-weight:700; fill:var(--dim); letter-spacing:.02em; }
+  .b-name { font-size:14.5px; font-weight:700; fill:var(--ink); }
+  .b-note { font-size:11.5px; fill:var(--dim); }
+  .e-label { font-size:11px; fill:var(--dim); paint-order:stroke; stroke:#f6f7f9; stroke-width:4px; }
+  .legend { font-size:12px; fill:var(--ink); }
+</style>
+<body>
+<svg id="d" xmlns="http://www.w3.org/2000/svg" width="1800" height="1290" viewBox="0 0 1800 1290"></svg>
+<script>
+const svg = document.getElementById('d');
+const NS = 'http://www.w3.org/2000/svg';
+const el = (tag, attrs, parent = svg) => { const e = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v); parent.appendChild(e); return e; };
+const text = (x, y, s, cls, anchor = 'start') => { const t = el('text', { x, y, class: cls, 'text-anchor': anchor }); t.textContent = s; return t; };
+
+// ---------- defs: arrow heads per colour
+const defs = el('defs', {});
+for (const [id, c] of Object.entries({ req: '#2f6fd6', pipe: '#d9761c', know: '#118a6c', read: '#7a5bc7', gray: '#8a93a3' })) {
+  const m = el('marker', { id: `a-${id}`, viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto-start-reverse' }, defs);
+  el('path', { d: 'M0,0 L10,5 L0,10 z', fill: c }, m);
+}
+
+// ---------- groups
+const group = (x, y, w, h, label, { fill = 'none', stroke = '#c3c9d3', dash = '', rx = 14, bottom = false } = {}) => {
+  el('rect', { x, y, width: w, height: h, rx, fill, stroke, 'stroke-width': 1.5, 'stroke-dasharray': dash });
+  text(x + 14, bottom ? y + h - 12 : y + 22, label, 'grp-label');
+};
+
+// ---------- boxes
+const B = {};
+const box = (id, x, y, w, h, name, note, { color = '#3a4458', fill = '#ffffff', icon = '' } = {}) => {
+  B[id] = { x, y, w, h };
+  el('rect', { x, y, width: w, height: h, rx: 9, fill, stroke: color, 'stroke-width': 1.6 });
+  el('rect', { x, y, width: 6, height: h, rx: 3, fill: color });
+  text(x + 16, y + 24, (icon ? icon + ' ' : '') + name, 'b-name');
+  (Array.isArray(note) ? note : [note]).forEach((n, i) => n && text(x + 16, y + 42 + i * 15, n, 'b-note'));
+};
+
+// side point of a box
+const P = (id, side, t = 0.5) => {
+  const b = B[id];
+  if (side === 'l') return [b.x, b.y + b.h * t];
+  if (side === 'r') return [b.x + b.w, b.y + b.h * t];
+  if (side === 't') return [b.x + b.w * t, b.y];
+  return [b.x + b.w * t, b.y + b.h];
+};
+const COLORS = { req: '#2f6fd6', pipe: '#d9761c', know: '#118a6c', read: '#7a5bc7', gray: '#8a93a3' };
+const edge = (pts, kind, label, { dash = false, lx, ly, both = false } = {}) => {
+  const d = pts.map((p, i) => `${i ? 'L' : 'M'}${p[0]},${p[1]}`).join(' ');
+  el('path', { d, fill: 'none', stroke: COLORS[kind], 'stroke-width': 1.8, 'stroke-dasharray': dash ? '6 5' : '',
+    'marker-end': `url(#a-${kind})`, ...(both ? { 'marker-start': `url(#a-${kind})` } : {}) });
+  if (label) {
+    const a = pts[Math.floor((pts.length - 1) / 2)], b = pts[Math.floor((pts.length - 1) / 2) + 1] ?? a;
+    text(lx ?? (a[0] + b[0]) / 2, ly ?? (a[1] + b[1]) / 2 - 6, label, 'e-label', 'middle');
+  }
+};
+
+// ---------- title
+text(40, 48, 'MONOLITH', 'title');
+text(200, 48, '인프라 아키텍처 · us-east-1 · AWS CDK 스택 MeetingSttStack (2026-12)', 'sub');
+
+// ================= band 1: requests =================
+group(24, 84, 196, 360, '사용자');
+box('browser', 40, 126, 165, 74, '브라우저', ['녹음·업로드·노트·검색', 'ONTOLOGY 그래프'], { color: '#2f6fd6' });
+box('agent', 40, 330, 165, 74, 'AI 에이전트', ['Claude Code·Cursor 등', 'MCP + 연결 키'], { color: '#2f6fd6' });
+
+group(236, 70, 1544, 1206, 'AWS Cloud · us-east-1', { stroke: '#232f3e', rx: 18 });
+
+box('cf', 262, 140, 190, 120, 'CloudFront', ['배포 1개 · OAC 3개', '/        → 정적 사이트', '/api/*  → ApiFn', '/mcp    → MCP 서버'], { color: '#8c4fff' });
+box('cognito', 262, 330, 190, 74, 'Cognito', ['로그인(Hosted UI)', '팀 = team-* 그룹'], { color: '#d6336c' });
+
+group(486, 90, 268, 350, '요청 처리', { dash: '5 4' });
+box('site', 504, 118, 232, 60, 'S3 · 정적 사이트', ['React SPA · 퍼블릭 차단'], { color: '#3f8624' });
+box('api', 504, 206, 232, 96, 'ApiFn', ['Lambda · Function URL(AWS_IAM)', '매 요청 ID 토큰·팀 다시 확인', '목록·노트·검색·그래프 API'], { color: '#e8730c' });
+box('mcp', 504, 330, 232, 96, 'MCP 서버', ['Lambda Web Function', '연결 키(해시) 검증', '도구 6개 · 데이터 읽기 전용'], { color: '#e8730c' });
+
+group(788, 90, 268, 350, '저장', { dash: '5 4' });
+box('s3', 806, 118, 232, 104, 'S3 · 데이터', ['uploads/ 오디오 · transcripts/ · notes/', 'qwen-transcripts/ GPU 결과', '퍼블릭 차단 · SSE-S3', '← 브라우저가 직접 업로드 (presigned)'], { color: '#3f8624' });
+box('ddb', 806, 250, 232, 96, 'DynamoDB', ['회의 메타·상태, 팀 공유 포인터', '연결 키 해시 · 사용자 설정', '삭제 보호 · PITR 35일'], { color: '#2e73b8' });
+
+box('bedrock', 1090, 118, 670, 96, 'Amazon Bedrock (관리형 모델 · 선은 생략)', ['Claude Opus 5.5 — SummarizeFn 전사문 보정(effort low)·노트(high) · ExtractGraphFn 관계 추출(high)', 'Titan Text Embeddings V2 — SearchIndexFn 문단 임베딩 · ApiFn·MCP 검색어 임베딩 (1024차원)'], { color: '#01a88d' });
+box('sec', 1090, 250, 670, 176, '보안 경계', [
+  '· 밖으로 열린 곳은 CloudFront 하나. S3 두 버킷 모두 퍼블릭 차단, API·MCP는 OAC 서명 없이 직접 호출 불가',
+  '· 사용자 데이터는 전부 ID 토큰 또는 연결 키가 필요. 팀 권한은 매 요청 Cognito에서 다시 읽음',
+  '· Neptune: 나갈 길 없는 VPC 안, GraphFn 보안그룹에서 오는 8182만 받음, IAM 인증(비밀번호 없음)',
+  '· OpenSearch: IAM 서명 필수, 쓰기는 SearchIndexFn · 읽기는 ApiFn·MCP만, 대시보드 닫힘',
+  '· 그래프·검색은 항상 "읽을 수 있는 회의 ID"를 먼저 정하고 그 ID로만 조회 — 색인·그래프에 권한 정보 없음',
+  '· 모든 함수 Node 22 · ARM64 · 로그 14일'], { color: '#5b6577', fill: '#fbfbfc' });
+
+// request edges
+edge([P('browser', 'r', 0.5), [240, P('browser','r',0.5)[1]], [240, P('cf','l',0.35)[1]], P('cf', 'l', 0.35)], 'req', 'HTTPS', { lx: 238, ly: 152 });
+edge([P('agent', 'r', 0.3), [240, P('agent','r',0.3)[1]], [240, P('cf','l',0.8)[1]], P('cf', 'l', 0.8)], 'req', '');
+text(244, 318, 'Bearer 키', 'e-label');
+edge([P('browser', 'b', 0.55), [131, 270], [228, 270], [228, 380], P('cognito', 'l', 0.7)], 'req', '로그인', { lx: 178, ly: 264 });
+edge([P('cf', 'r', 0.22), [478, P('cf','r',0.22)[1]], [478, P('site','l')[1]], P('site', 'l')], 'req', '');
+edge([P('cf', 'r', 0.5), P('api', 'l', 0.42)], 'req', 'OAC 서명', { ly: 192 });
+edge([P('cf', 'r', 0.8), [478, P('cf','r',0.8)[1]], [478, P('mcp','l',0.4)[1]], P('mcp', 'l', 0.4)], 'req', '');
+edge([P('api', 'l', 0.85), [470, P('api','l',0.85)[1]], [470, P('cognito','r',0.3)[1]], P('cognito', 'r', 0.3)], 'gray', '', { dash: true });
+edge([P('mcp', 'l', 0.85), P('cognito', 'r', 0.85)], 'gray', '', { dash: true });
+text(357, 424, '매 요청 계정·팀 확인', 'e-label', 'middle');
+edge([P('api', 'r', 0.25), P('s3', 'l', 0.6)], 'req', '');
+edge([P('api', 'r', 0.65), P('ddb', 'l', 0.4)], 'req', '');
+edge([P('mcp', 'r', 0.5), [772, P('mcp','r',0.5)[1]], [772, P('ddb','l',0.8)[1]], P('ddb', 'l', 0.8)], 'read', '', { dash: true });
+edge([P('browser', 't', 0.5), [122, 100], [922, 100], P('s3', 't', 0.5)], 'req', '');
+
+// ================= band 2: pipeline =================
+group(254, 476, 1506, 330, '녹음 처리 파이프라인 — 업로드 → 전사 → GPU 정밀 전사 → 보정·노트', { dash: '5 4', bottom: true });
+const X = [272, 484, 696, 908, 1120, 1332, 1544], W = 196;
+box('ebUp', X[0], 516, W, 74, 'EventBridge', ['S3 Object Created', 'uploads/*'], { color: '#e7157b' });
+box('ingest', X[1], 516, W, 74, 'IngestFn', ['파일 속 녹음 시각(mvhd)', 'Transcribe 시작'], { color: '#e8730c' });
+box('transcribe', X[2], 516, W, 74, 'Amazon Transcribe', ['ko-KR · 화자 분리', '(최대 10명)'], { color: '#01a88d' });
+box('ebTr', X[3], 516, W, 74, 'EventBridge', ['Transcribe Job', 'State Change'], { color: '#e7157b' });
+box('tcomplete', X[4], 516, W, 74, 'TranscribeCompleteFn', ['화자별 대화문 생성'], { color: '#e8730c' });
+box('refine', X[5], 516, W, 74, 'RefineFn', ['GPU 서버에 작업 전달', '꺼져 있으면 바로 노트로'], { color: '#e8730c' });
+box('ssmrun', X[6], 516, W, 74, 'SSM Run Command', ['인바운드 포트 없음'], { color: '#7d8998' });
+box('gpu', X[6], 680, W, 104, 'GPU 서버 · EC2', ['g5.xlarge · NVIDIA A10G', 'Nemotron ASR + 화자 분리', '결과를 S3에 씀', '스택 밖 · 태그로 찾음'], { color: '#e8730c' });
+box('ebGpu', X[5], 680, W, 96, 'EventBridge', ['S3 Object Created', 'qwen-transcripts/*', '(결과 또는 실패 표식)'], { color: '#e7157b' });
+box('summarize', X[4], 680, W, 96, 'SummarizeFn', ['두 전사문 대조·보정', '노트·제목 작성 → DONE', 'Bedrock Opus 5.5'], { color: '#e8730c' });
+box('reaper', X[0], 680, W, 96, 'ReaperFn', ['EventBridge 10분 주기', '멈춘 회의 재시도', '(이벤트는 best-effort)'], { color: '#e8730c' });
+
+edge([P('s3', 'r', 0.5), [1066, P('s3','r',0.5)[1]], [1066, 496], [370, 496], P('ebUp', 't')], 'pipe', 'uploads/ 에 오디오 도착', { lx: 700, ly: 490 });
+edge([P('ebUp', 'r'), P('ingest', 'l')], 'pipe', '');
+edge([P('ingest', 'r'), P('transcribe', 'l')], 'pipe', '');
+edge([P('transcribe', 'r'), P('ebTr', 'l')], 'pipe', '');
+edge([P('ebTr', 'r'), P('tcomplete', 'l')], 'pipe', '');
+edge([P('tcomplete', 'r'), P('refine', 'l')], 'pipe', '');
+edge([P('refine', 'r'), P('ssmrun', 'l')], 'pipe', '');
+edge([P('ssmrun', 'b'), P('gpu', 't')], 'pipe', '');
+edge([P('gpu', 'l'), P('ebGpu', 'r')], 'pipe', '');
+edge([P('ebGpu', 'l'), P('summarize', 'r')], 'pipe', '');
+edge([P('refine', 'b', 0.2), [1371, 650], [1218, 650], P('summarize', 't')], 'pipe', 'GPU 꺼짐 → 바로', { dash: true, lx: 1294, ly: 644 });
+edge([P('reaper', 'r', 0.5), [1100, P('reaper','r',0.5)[1]]], 'gray', '멈춘 단계를 다시 시작 (Transcribe · GPU · 노트)', { dash: true, lx: 690, ly: 722 });
+
+// ================= band 3: knowledge & search =================
+group(254, 838, 1506, 422, '지식·검색 계층 — 노트가 끝나면 비동기로', { dash: '5 4' });
+box('extract', 1120, 884, 196, 92, 'ExtractGraphFn', ['대상·관계·근거 추출', '온톨로지·원문 대조', 'Bedrock Opus 5.5'], { color: '#118a6c' });
+box('index', 1120, 1110, 196, 104, 'SearchIndexFn', ['문단으로 잘라 임베딩', '노트 작성 후 · 노트 수정·', '제목 변경·삭제 시(ApiFn)', 'Bedrock Titan V2'], { color: '#118a6c' });
+group(1346, 862, 396, 140, 'VPC · isolated · NAT·IGW·라우트 없음', { stroke: '#118a6c', fill: 'rgba(17,138,108,.05)' });
+box('graphfn', 1362, 896, 170, 90, 'GraphFn', ['Neptune에 닿는 유일한', '함수 · SPARQL 8182'], { color: '#118a6c' });
+box('neptune', 1556, 896, 170, 90, 'Neptune', ['RDF · SPARQL', 'db.t4g.medium · IAM'], { color: '#2e73b8' });
+box('aoss', 1362, 1110, 364, 104, 'OpenSearch Serverless', ['NextGen 벡터 컬렉션 · 10분 쉬면 0 OCU', '한국어 단어(2글자 조각) + 의미 검색', '회의마다 제목·노트·전사문 문단'], { color: '#2e73b8' });
+
+edge([P('summarize', 'b', 0.5), P('extract', 't', 0.5)], 'know', '');
+edge([P('summarize', 'b', 0.15), [1149, 860], [1100, 860], [1100, 1162], P('index', 'l', 0.5)], 'know', '');
+text(1102, 830, '비동기 호출', 'e-label');
+edge([P('extract', 'r', 0.5), P('graphfn', 'l', 0.5)], 'know', '');
+edge([P('graphfn', 'r'), P('neptune', 'l')], 'know', '');
+edge([P('index', 'r', 0.5), P('aoss', 'l', 0.5)], 'know', '쓰기');
+
+// reads: one bus from ApiFn and MCP, down the left margin, then across under the rows
+edge([P('mcp', 'b', 0.15), [539, 452], [246, 452], [246, 1050], [1447, 1050], P('graphfn', 'b', 0.5)], 'read', '', { dash: true });
+edge([[1447, 1050], [1447, 1050], [1544, 1050], P('aoss', 't', 0.5)], 'read', '', { dash: true });
+text(560, 1042, 'ApiFn(GET /api/graph·/api/search) · MCP(search_meetings·그래프 도구) — 읽을 수 있는 회의 ID와 함께 조회', 'e-label');
+text(262, 466, 'ApiFn·MCP의 그래프·검색 읽기', 'e-label');
+
+// ---------- legend (lower left of band 3)
+const lg = (x, y, kind, label, dash) => {
+  el('line', { x1: x, y1: y, x2: x + 34, y2: y, stroke: COLORS[kind], 'stroke-width': 2, 'stroke-dasharray': dash ? '6 5' : '', 'marker-end': `url(#a-${kind})` });
+  text(x + 44, y + 4, label, 'legend');
+};
+text(290, 900, '범례', 'grp-label');
+lg(290, 930, 'req', '요청 경로');
+lg(290, 962, 'pipe', '녹음 처리');
+lg(290, 994, 'know', '지식·검색 쓰기');
+lg(560, 930, 'read', '지식·검색 읽기 (권한 걸러서)', true);
+lg(560, 962, 'gray', '확인·재시도', true);
+text(290, 1110, '설정값(앱 클라이언트 ID)은 Parameter Store, 로그는 CloudWatch Logs — 그림에서 생략', 'sub');
+text(290, 1134, 'GPU 서버만 고정비(쓸 때만 켜기 권장). Neptune은 상시, OpenSearch는 쓰는 동안만 과금.', 'sub');
+</script>
+</body></html>
