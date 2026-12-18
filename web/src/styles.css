@@ -1194,3 +1194,51 @@ button.linklike:hover:not(:disabled) { background: none; text-decoration: underl
 .mi-hit-text { display: block; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; }
 .mi-hit mark { background: rgba(255, 200, 70, 0.22); color: var(--text); border-radius: 2px; padding: 0 1px; }
 .mi-hit.meaning .mi-hit-text { font-style: italic; }
+
+/* ---------------------------------------------------------------- to-dos */
+.todo-panel .ph-row { align-items: flex-start; }
+.todo-groups { display: flex; flex-direction: column; gap: 18px; margin-top: 12px; }
+.todo-group h3 { display: flex; align-items: center; gap: 8px; font-size: 14px; margin: 0 0 6px; }
+.todo-item { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface); margin-bottom: 6px; }
+.todo-item.open { border-color: var(--btn-edge); }
+.todo-item.done .todo-title { text-decoration: line-through; color: var(--muted); }
+.todo-row { display: flex; align-items: flex-start; gap: 10px; padding: 9px 12px; }
+.todo-check {
+  flex-shrink: 0; width: 20px; height: 20px; margin-top: 1px; padding: 0; border-radius: 50%;
+  border: 1.5px solid var(--border-strong); background: transparent; color: #fff; font-size: 12px; line-height: 1;
+}
+.todo-check:hover:not(:disabled) { border-color: var(--done); background: rgba(70, 185, 90, 0.15); }
+.todo-check.on { background: var(--done); border-color: var(--done); }
+.todo-main { flex: 1; min-width: 0; text-align: left; background: none; border: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+.todo-main:hover:not(:disabled) { background: none; }
+.todo-title { font-size: 14px; color: var(--text); }
+.todo-meta { display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px; color: var(--muted); align-items: center; }
+.todo-tag { padding: 0 6px; border-radius: 4px; background: var(--surface-3); color: var(--text-dim); }
+.todo-due { font-weight: 600; }
+.todo-due.over { color: #ff6b6b; }
+.todo-due.soon { color: #f2b84b; }
+.todo-due.none { font-weight: 400; }
+.todo-ai { padding: 0 5px; border: 1px solid var(--border-strong); border-radius: 4px; font-size: 10.5px; }
+.todo-detail { padding: 0 12px 12px 42px; display: flex; flex-direction: column; gap: 10px; }
+.todo-source { display: flex; flex-direction: column; gap: 4px; }
+.todo-quote { display: block; color: var(--text-dim); border-left: 2px solid var(--border-strong); padding-left: 8px; }
+.todo-form { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px 12px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--surface-2); }
+.todo-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-dim); }
+.todo-form .wide { grid-column: 1 / -1; }
+.todo-form textarea { resize: vertical; }
+button.danger { color: #ff6b6b; }
+.todo-toast {
+  position: fixed; bottom: 22px; left: 50%; transform: translateX(-50%); z-index: 60;
+  display: flex; align-items: center; gap: 12px; padding: 9px 14px; border-radius: 8px;
+  background: var(--surface-3); border: 1px solid var(--border-strong); box-shadow: 0 6px 24px rgba(0, 0, 0, 0.4);
+}
+
+/* calendar: tabs and the task view */
+.cal-tabs { margin-right: 6px; }
+.task-chip { border-left: 0; }
+.task-chip .chip-bar { width: 3px; align-self: stretch; border-radius: 2px; flex-shrink: 0; }
+.taskweek { display: flex; flex-direction: column; }
+.taskweek-body { display: grid; gap: 0; border-top: 1px solid var(--border); }
+.taskweek-body .cell { min-height: 220px; border-right: 1px solid var(--border); padding: 6px; display: flex; flex-direction: column; gap: 4px; }
+.taskweek-body .cell:last-child { border-right: 0; }
+.task-cal-foot { padding: 8px 12px; }

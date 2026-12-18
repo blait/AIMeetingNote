@@ -61,6 +61,10 @@ import { invokeGraph, readableGraph } from '../lib/graph-client';
 import { startIndexing } from '../lib/search-client';
 import { searchMeetings } from '../search/search';
 import { warm as warmSearch } from '../search/opensearch';
+import { parseHome, readableTask, readableTasks, toView } from '../tasks/access';
+import { TASK_LIMITS, validDate } from '../tasks/model';
+import type { TaskHome, TaskItem } from '../tasks/model';
+import { deleteTask, deleteTasks, homePk, listTasksAt, putTask, taskSk, updateTask } from '../tasks/store';
 
 const lambda = new LambdaClient({});
 const SUMMARIZE_FN = process.env.SUMMARIZE_FUNCTION_NAME!;
@@ -157,6 +161,12 @@ export const handler = async (event: FunctionUrlEvent): Promise<Reply> => {
       // Best effort: the page asks when the search box gets focus; failure changes nothing.
       await warmSearch().catch((err: Error) => console.warn(`Search warm-up failed: ${err.message}`));
       return json(200, { ok: true });
+    }
+    if (method === 'GET' && path === '/tasks') return await listTasksRoute(caller, query);
+    if (method === 'POST' && path === '/tasks') return await createTaskRoute(caller, event);
+    const taskMatch = /^\/tasks\/([^/]+)\/([^/]+)$/.exec(path);
+    if (taskMatch && (method === 'PATCH' || method === 'DELETE')) {
+      return await taskRoute(caller, method, decodeURIComponent(taskMatch[1]!), decodeURIComponent(taskMatch[2]!), event);
     }
     if (method === 'PUT' && path === '/preferences') return await savePreferencesRoute(caller, event);
     if (method === 'POST' && path === '/password') return await changePasswordRoute(caller, event);
@@ -450,6 +460,120 @@ async function searchRoute(caller: Caller, query: Record<string, string | undefi
   });
   console.log(`Search: ${result.results.length} meetings of ${result.searched}`);
   return json(200, result);
+}
+
+// ------------------------------------------------------------------ tasks
+
+/** The teams a request may look at: all of the caller's, or one of them. */
+function scopeTeams(caller: Caller, team?: string): string[] {
+  if (!team) return caller.teams;
+  const wanted = team === 'personal' ? personalTeam(caller.sub) : team.trim().toLowerCase();
+  if (!caller.teams.includes(wanted)) throw new Forbidden('속해 있지 않은 팀입니다');
+  return [wanted];
+}
+
+/** Every task the caller may see: of readable meetings in the last year, and added by hand to their teams. */
+async function listTasksRoute(caller: Caller, query: Record<string, string | undefined>): Promise<Reply> {
+  const days = Math.min(Math.max(Number(query.days) || 365, 7), 730);
+  const now = Date.now();
+  const tasks = await readableTasks(
+    caller.teams,
+    scopeTeams(caller, query.team),
+    new Date(now - days * 86_400_000).toISOString(),
+    new Date(now + 30 * 86_400_000).toISOString(),
+  );
+  return json(200, { tasks });
+}
+
+type TaskFields = Partial<Record<'title' | 'detail' | 'assignee' | 'dueDate' | 'account' | 'project', string | null>>;
+
+/** The editable fields of a request body, checked; `null` or '' clears a field. */
+function taskFields(body: TaskFields): Partial<TaskItem> {
+  const out: Partial<TaskItem> = {};
+  const text = (key: 'detail' | 'assignee' | 'account' | 'project', max: number) => {
+    if (!(key in body)) return;
+    const v = body[key];
+    if (v !== null && typeof v !== 'string') throw new BadRequest(`${key} must be text`);
+    const t = (v ?? '').trim();
+    if (t.length > max) throw new BadRequest(`${key}는 ${max}자까지입니다`);
+    out[key] = t || undefined;
+  };
+  if ('title' in body) {
+    const t = typeof body.title === 'string' ? body.title.trim() : '';
+    if (!t) throw new BadRequest('할 일 제목을 입력해 주세요');
+    if (t.length > TASK_LIMITS.title) throw new BadRequest(`제목은 ${TASK_LIMITS.title}자까지입니다`);
+    out.title = t;
+  }
+  text('detail', TASK_LIMITS.detail);
+  text('assignee', TASK_LIMITS.assignee);
+  text('account', TASK_LIMITS.account);
+  text('project', TASK_LIMITS.project);
+  if ('dueDate' in body) {
+    if (body.dueDate === null || body.dueDate === '') out.dueDate = undefined;
+    else {
+      const d = validDate(body.dueDate);
+      if (!d) throw new BadRequest('기한은 YYYY-MM-DD 날짜여야 합니다');
+      out.dueDate = d;
+    }
+    // A date set by hand replaces whatever was said in the meeting.
+    out.dueText = undefined;
+  }
+  return out;
+}
+
+/** Adds a task by hand to one of the caller's teams, or to 나만 보기. */
+async function createTaskRoute(caller: Caller, event: FunctionUrlEvent): Promise<Reply> {
+  const body = parseBody<TaskFields & { scope?: string }>(event);
+  if (!body.scope) throw new BadRequest('공유 범위를 골라 주세요');
+  const [team] = scopeTeams(caller, body.scope);
+  const fields = taskFields({ ...body, title: body.title ?? '' });
+  const home = `s.${team}` as TaskHome;
+  const taskId = ulid();
+  const now = new Date().toISOString();
+  const task: TaskItem = {
+    pk: homePk(home),
+    sk: taskSk(taskId),
+    taskId,
+    home,
+    scope: team,
+    title: fields.title!,
+    ...fields,
+    status: 'open',
+    source: 'user',
+    createdAt: now,
+    updatedAt: now,
+    createdBy: caller.email,
+  };
+  await putTask(task);
+  return json(201, { task: toView(task) });
+}
+
+/** Edits, completes, reopens or deletes a task the caller may see. Missing and forbidden look the same. */
+async function taskRoute(caller: Caller, method: string, rawHome: string, taskId: string, event: FunctionUrlEvent): Promise<Reply> {
+  const home = parseHome(rawHome);
+  const found = home ? await readableTask(caller.teams, home, taskId) : undefined;
+  if (!home || !found) throw new NotFound('할 일을 찾을 수 없습니다');
+
+  if (method === 'DELETE') {
+    await deleteTask(home, taskId);
+    return json(200, { message: 'Deleted' });
+  }
+
+  const body = parseBody<TaskFields & { status?: string }>(event);
+  const patch = taskFields(body);
+  const now = new Date().toISOString();
+  if (body.status !== undefined) {
+    if (body.status !== 'open' && body.status !== 'done') throw new BadRequest('status는 open 또는 done입니다');
+    patch.status = body.status;
+    patch.completedAt = body.status === 'done' ? now : undefined;
+  }
+  if (Object.keys(patch).length === 0) throw new BadRequest('바꿀 내용이 없습니다');
+  patch.updatedAt = now;
+  // A person's change, so a re-extraction of the meeting will not undo it.
+  if (found.task.source === 'ai') patch.editedAt = now;
+  const updated = await updateTask(home, taskId, patch);
+  if (!updated) throw new NotFound('할 일을 찾을 수 없습니다');
+  return json(200, { task: toView(updated, found.meeting) });
 }
 
 /** What a scope id may look like: a team id as `users.ts` creates them, or 나만 보기. */
@@ -837,6 +961,8 @@ async function deleteRoute(meeting: MeetingItem): Promise<Reply> {
   if (meeting.searchIndexedAt) {
     await startIndexing({ op: 'drop', meetingId: meeting.meetingId, counts: meeting.searchCounts });
   }
+  // Its tasks live in its partition and would otherwise outlive it, unreadable.
+  await deleteTasks(await listTasksAt(`m.${meeting.meetingId}`));
   return json(200, { message: 'Deleted', meetingId: meeting.meetingId });
 }
 

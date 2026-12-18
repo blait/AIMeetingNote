@@ -78,14 +78,14 @@ box('cognito', 262, 330, 190, 74, 'Cognito', ['로그인(Hosted UI)', '팀 = tea
 
 group(486, 90, 268, 350, '요청 처리', { dash: '5 4' });
 box('site', 504, 118, 232, 60, 'S3 · 정적 사이트', ['React SPA · 퍼블릭 차단'], { color: '#3f8624' });
-box('api', 504, 206, 232, 96, 'ApiFn', ['Lambda · Function URL(AWS_IAM)', '매 요청 ID 토큰·팀 다시 확인', '목록·노트·검색·그래프 API'], { color: '#e8730c' });
+box('api', 504, 206, 232, 96, 'ApiFn', ['Lambda · Function URL(AWS_IAM)', '매 요청 ID 토큰·팀 다시 확인', '목록·노트·검색·그래프·할 일 API'], { color: '#e8730c' });
 box('mcp', 504, 330, 232, 96, 'MCP 서버', ['Lambda Web Function', '연결 키(해시) 검증', '도구 6개 · 데이터 읽기 전용'], { color: '#e8730c' });
 
 group(788, 90, 268, 350, '저장', { dash: '5 4' });
 box('s3', 806, 118, 232, 104, 'S3 · 데이터', ['uploads/ 오디오 · transcripts/ · notes/', 'qwen-transcripts/ GPU 결과', '퍼블릭 차단 · SSE-S3', '← 브라우저가 직접 업로드 (presigned)'], { color: '#3f8624' });
-box('ddb', 806, 250, 232, 96, 'DynamoDB', ['회의 메타·상태, 팀 공유 포인터', '연결 키 해시 · 사용자 설정', '삭제 보호 · PITR 35일'], { color: '#2e73b8' });
+box('ddb', 806, 250, 232, 96, 'DynamoDB', ['회의 메타·상태, 팀 공유 포인터', '할 일 · 연결 키 해시 · 사용자 설정', '삭제 보호 · PITR 35일'], { color: '#2e73b8' });
 
-box('bedrock', 1090, 118, 670, 96, 'Amazon Bedrock (관리형 모델 · 선은 생략)', ['Claude Opus 5.5 — SummarizeFn 전사문 보정(effort low)·노트(high) · ExtractGraphFn 관계 추출(high)', 'Titan Text Embeddings V2 — SearchIndexFn 문단 임베딩 · ApiFn·MCP 검색어 임베딩 (1024차원)'], { color: '#01a88d' });
+box('bedrock', 1090, 118, 670, 96, 'Amazon Bedrock (관리형 모델 · 선은 생략)', ['Claude Opus 5.5 — SummarizeFn 보정(low)·노트(high) · ExtractGraphFn 관계(high) · TaskExtractFn 할 일(low)', 'Titan Text Embeddings V2 — SearchIndexFn 문단 임베딩 · ApiFn·MCP 검색어 임베딩 (1024차원)'], { color: '#01a88d' });
 box('sec', 1090, 250, 670, 176, '보안 경계', [
   '· 밖으로 열린 곳은 CloudFront 하나. S3 두 버킷 모두 퍼블릭 차단, API·MCP는 OAC 서명 없이 직접 호출 불가',
   '· 사용자 데이터는 전부 ID 토큰 또는 연결 키가 필요. 팀 권한은 매 요청 Cognito에서 다시 읽음',
@@ -139,7 +139,8 @@ edge([P('refine', 'b', 0.2), [1371, 650], [1218, 650], P('summarize', 't')], 'pi
 edge([P('reaper', 'r', 0.5), [1100, P('reaper','r',0.5)[1]]], 'gray', '멈춘 단계를 다시 시작 (Transcribe · GPU · 노트)', { dash: true, lx: 690, ly: 722 });
 
 // ================= band 3: knowledge & search =================
-group(254, 838, 1506, 422, '지식·검색 계층 — 노트가 끝나면 비동기로', { dash: '5 4' });
+group(254, 838, 1506, 422, '지식·검색·할 일 — 노트가 끝나면 비동기로', { dash: '5 4' });
+box('tasks', 880, 884, 196, 92, 'TaskExtractFn', ['할 일·담당·기한·고객사 추출', '→ DynamoDB (회의 파티션)', 'Bedrock Opus 5.5'], { color: '#118a6c' });
 box('extract', 1120, 884, 196, 92, 'ExtractGraphFn', ['대상·관계·근거 추출', '온톨로지·원문 대조', 'Bedrock Opus 5.5'], { color: '#118a6c' });
 box('index', 1120, 1110, 196, 104, 'SearchIndexFn', ['문단으로 잘라 임베딩', '노트 작성 후 · 노트 수정·', '제목 변경·삭제 시(ApiFn)', 'Bedrock Titan V2'], { color: '#118a6c' });
 group(1346, 862, 396, 140, 'VPC · isolated · NAT·IGW·라우트 없음', { stroke: '#118a6c', fill: 'rgba(17,138,108,.05)' });
@@ -149,6 +150,7 @@ box('aoss', 1362, 1110, 364, 104, 'OpenSearch Serverless', ['NextGen 벡터 컬�
 
 edge([P('summarize', 'b', 0.5), P('extract', 't', 0.5)], 'know', '');
 edge([P('summarize', 'b', 0.15), [1149, 860], [1100, 860], [1100, 1162], P('index', 'l', 0.5)], 'know', '');
+edge([[1100, 868], [978, 868], P('tasks', 't')], 'know', '');
 text(1102, 830, '비동기 호출', 'e-label');
 edge([P('extract', 'r', 0.5), P('graphfn', 'l', 0.5)], 'know', '');
 edge([P('graphfn', 'r'), P('neptune', 'l')], 'know', '');
@@ -171,7 +173,8 @@ lg(290, 962, 'pipe', '녹음 처리');
 lg(290, 994, 'know', '지식·검색 쓰기');
 lg(560, 930, 'read', '지식·검색 읽기 (권한 걸러서)', true);
 lg(560, 962, 'gray', '확인·재시도', true);
-text(290, 1110, '설정값(앱 클라이언트 ID)은 Parameter Store, 로그는 CloudWatch Logs — 그림에서 생략', 'sub');
-text(290, 1134, 'GPU 서버만 고정비(쓸 때만 켜기 권장). Neptune은 상시, OpenSearch는 쓰는 동안만 과금.', 'sub');
+text(290, 1110, '설정값은 Parameter Store, 로그는 CloudWatch Logs — 그림에서 생략', 'sub');
+text(290, 1134, '고정비: GPU 서버(쓸 때만 켜기 권장)와 Neptune.', 'sub');
+text(290, 1158, 'OpenSearch는 쓰는 동안만 과금.', 'sub');
 </script>
 </body></html>

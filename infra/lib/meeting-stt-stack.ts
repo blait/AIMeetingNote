@@ -344,6 +344,16 @@ export class MeetingSttStack extends cdk.Stack {
     searchIndexFn.addToRolePolicy(searchApiAccess);
     searchIndexFn.addToRolePolicy(embedInvoke);
 
+    // Finds each meeting's to-dos after its note. Outside the VPC: Bedrock, S3, DynamoDB.
+    const taskExtractFn = makeFn('TaskExtractFn', 'extract-tasks', {
+      memorySize: 512,
+      timeout: Duration.minutes(5),
+      // A failure is recorded on the meeting (tasksStatus FAILED); a retry would pay twice.
+      retryAttempts: 0,
+      environment: { ...commonEnv },
+    });
+    taskExtractFn.addToRolePolicy(bedrockInvoke);
+
     const summarizeFn = makeFn('SummarizeFn', 'summarize', {
       memorySize: 512,
       // Bedrock on a long transcript, plus the map-reduce path for outliers.
@@ -352,10 +362,12 @@ export class MeetingSttStack extends cdk.Stack {
         ...commonEnv,
         EXTRACT_FUNCTION_NAME: extractGraphFn.functionName,
         SEARCH_INDEX_FUNCTION_NAME: searchIndexFn.functionName,
+        TASKS_FUNCTION_NAME: taskExtractFn.functionName,
       },
     });
     extractGraphFn.grantInvoke(summarizeFn);
     searchIndexFn.grantInvoke(summarizeFn);
+    taskExtractFn.grantInvoke(summarizeFn);
 
     /**
      * Launches the GPU worker that re-transcribes with Qwen3-ASR.
@@ -662,6 +674,9 @@ export class MeetingSttStack extends cdk.Stack {
     dataBucket.grantRead(extractGraphFn, 'transcripts/*');
     dataBucket.grantRead(extractGraphFn, 'notes/*');
     table.grantReadWriteData(searchIndexFn);
+    table.grantReadWriteData(taskExtractFn);
+    dataBucket.grantRead(taskExtractFn, 'transcripts/*');
+    dataBucket.grantRead(taskExtractFn, 'notes/*');
     dataBucket.grantRead(searchIndexFn, 'transcripts/*');
     dataBucket.grantRead(searchIndexFn, 'notes/*');
 

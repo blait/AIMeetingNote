@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useAuth } from 'react-oidc-context';
 import { api, setTokenProvider } from './api';
-import type { MeetingSummary, Session } from './api';
+import type { MeetingSummary, Session, Task } from './api';
 import type { AppConfig } from './config';
 import { kstDayKey, kstToday, monthDays, rangeFor, rangeLabel, shift, weekDays } from './time';
 import type { ViewMode } from './time';
@@ -15,6 +15,8 @@ import { AdminPanel } from './components/AdminPanel';
 import { AgentKeysPanel } from './components/AgentKeysPanel';
 import { InvitePanel } from './components/InvitePanel';
 import { GraphPanel } from './components/GraphPanel';
+import { TaskCalendar } from './components/TaskCalendar';
+import { TodoPanel } from './components/TodoPanel';
 import { knownScopes, resolveColors } from './scopes';
 import { PasswordDialog } from './components/PasswordDialog';
 import { isTerminal } from './components/StatusBadge';
@@ -76,6 +78,12 @@ export function App({ config }: { config: AppConfig }) {
   const [showAgents, setShowAgents] = useState(false);
   const [showInvite, setShowInvite] = useState(false);
   const [showGraph, setShowGraph] = useState(false);
+  const [showTodo, setShowTodo] = useState(false);
+  const [tasks, setTasks] = useState<Task[]>();
+  const [tasksError, setTasksError] = useState<string>();
+  const [taskFocus, setTaskFocus] = useState<{ home: string; taskId: string }>();
+  /** The calendar shows meetings or tasks. */
+  const [calTab, setCalTab] = useState<'meetings' | 'tasks'>('meetings');
   const [savedColors, setSavedColors] = useState<Record<string, string>>({});
   const [scopeFilter, setScopeFilterState] = useState(() => localStorage.getItem(SCOPE_FILTER_KEY) ?? '');
   const setScopeFilter = useCallback((scope: string) => {
@@ -106,12 +114,26 @@ export function App({ config }: { config: AppConfig }) {
       else if (showAgents) setShowAgents(false);
       else if (showInvite) setShowInvite(false);
       else if (showGraph) setShowGraph(false);
+      else if (showTodo) setShowTodo(false);
       else if (showMenu) setShowMenu(false);
       else if (showCalendar) setShowCalendar(false);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [showPassword, showAdmin, showAgents, showInvite, showGraph, showMenu, showCalendar]);
+  }, [showPassword, showAdmin, showAgents, showInvite, showGraph, showTodo, showMenu, showCalendar]);
+
+  /** Tasks are fetched when the list or the calendar's task tab is opened, and kept while edited. */
+  const loadTasks = useCallback(async () => {
+    try {
+      setTasks((await api.tasks()).tasks);
+      setTasksError(undefined);
+    } catch (err) {
+      setTasksError((err as Error).message);
+    }
+  }, []);
+  useEffect(() => {
+    if (auth.isAuthenticated && (showTodo || (showCalendar && calTab === 'tasks'))) void loadTasks();
+  }, [auth.isAuthenticated, showTodo, showCalendar, calTab, loadTasks]);
 
   // What agents connect to. From the configured origin rather than the page's, so
   // a local dev server does not hand out its own address.
@@ -202,6 +224,7 @@ export function App({ config }: { config: AppConfig }) {
     setShowInvite(false);
     setShowAdmin(false);
     setShowGraph(false);
+    setShowTodo(false);
   }, []);
 
   const selected = useMemo(
@@ -280,9 +303,24 @@ export function App({ config }: { config: AppConfig }) {
 
         <div className="topbar-right">
           <button
+            className={`ghost ${showTodo ? 'on' : ''}`}
+            onClick={() => {
+              setShowTodo(!showTodo);
+              setTaskFocus(undefined);
+              setShowGraph(false);
+              setShowAgents(false);
+              setShowInvite(false);
+              setShowAdmin(false);
+            }}
+            title="회의에서 찾은 할 일"
+          >
+            TODO
+          </button>
+          <button
             className={`ghost ${showGraph ? 'on' : ''}`}
             onClick={() => {
               setShowGraph(!showGraph);
+              setShowTodo(false);
               setShowAgents(false);
               setShowInvite(false);
               setShowAdmin(false);
@@ -417,6 +455,14 @@ export function App({ config }: { config: AppConfig }) {
             <button className="ghost icon" onClick={() => setAnchorDay(shift(mode, anchorDay, -1))} aria-label="이전">
               ‹
             </button>
+            <div className="viewswitch cal-tabs" role="tablist" aria-label="캘린더 보기">
+              <button className={calTab === 'meetings' ? 'on' : ''} onClick={() => setCalTab('meetings')} role="tab" aria-selected={calTab === 'meetings'}>
+                회의 일정
+              </button>
+              <button className={calTab === 'tasks' ? 'on' : ''} onClick={() => setCalTab('tasks')} role="tab" aria-selected={calTab === 'tasks'}>
+                할 일
+              </button>
+            </div>
             <strong>{rangeLabel(mode, anchorDay)}</strong>
             <button className="ghost icon" onClick={() => setAnchorDay(shift(mode, anchorDay, 1))} aria-label="다음">
               ›
@@ -436,7 +482,25 @@ export function App({ config }: { config: AppConfig }) {
             </button>
           </div>
 
-          {mode === 'month' ? (
+          {calTab === 'tasks' ? (
+            <TaskCalendar
+              mode={mode}
+              days={calendarDays}
+              tasks={tasks ?? []}
+              onOpenTask={(t) => {
+                setTaskFocus({ home: t.home, taskId: t.taskId });
+                setShowTodo(true);
+                setShowGraph(false);
+                setShowAgents(false);
+                setShowInvite(false);
+                setShowAdmin(false);
+              }}
+              onOpenDay={(dayKey) => {
+                setAnchorDay(dayKey);
+                setMode('day');
+              }}
+            />
+          ) : mode === 'month' ? (
             <MonthGrid
               days={calendarDays}
               meetings={calendarMeetings}
@@ -476,7 +540,21 @@ export function App({ config }: { config: AppConfig }) {
         />
 
         <section className="reader">
-          {showGraph ? (
+          {showTodo ? (
+            <TodoPanel
+              tasks={tasks}
+              loadError={tasksError}
+              scopes={scopes}
+              ownScopes={[...(session?.teams ?? []), 'personal']}
+              onTasksChange={(update) => setTasks((list) => update(list ?? []))}
+              onOpenMeeting={(meetingId) => {
+                setSelectedId(meetingId);
+                setShowTodo(false);
+              }}
+              onClose={() => setShowTodo(false)}
+              focus={taskFocus}
+            />
+          ) : showGraph ? (
             <GraphPanel
               scopes={scopes}
               onOpenMeeting={(meetingId) => {

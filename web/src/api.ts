@@ -45,6 +45,43 @@ export interface ManagedUser {
   isAdmin: boolean;
 }
 
+/** A to-do: found in a meeting by AI, or added by hand. */
+export interface Task {
+  taskId: string;
+  /** Where it lives: `m.<meetingId>` or `s.<team>`; part of its address in the API. */
+  home: string;
+  meetingId?: string;
+  scope?: string;
+  title: string;
+  detail?: string;
+  assignee?: string;
+  /** YYYY-MM-DD. */
+  dueDate?: string;
+  /** The deadline as said in the meeting. */
+  dueText?: string;
+  /** Customer company. */
+  account?: string;
+  /** The customer's game, service or project. */
+  project?: string;
+  status: 'open' | 'done';
+  source: 'ai' | 'user';
+  quote?: string;
+  atSec?: number;
+  createdAt: string;
+  updatedAt: string;
+  editedAt?: string;
+  completedAt?: string;
+  createdBy?: string;
+  teams: string[];
+  meetingTitle?: string;
+  meetingStartUtc?: string;
+}
+
+/** Fields a person may set; null or '' clears one. */
+export type TaskEdit = Partial<Record<'title' | 'detail' | 'assignee' | 'dueDate' | 'account' | 'project', string | null>> & {
+  status?: 'open' | 'done';
+};
+
 /** One place in a meeting that matched a search. */
 export interface SearchPassage {
   kind: 'title' | 'note' | 'transcript';
@@ -393,6 +430,26 @@ export const api = {
     if (opts.team) q.set('team', opts.team);
     if (opts.days) q.set('days', String(opts.days));
     return asJson(await request(`/search?${q}`));
+  },
+
+  async tasks(opts: { team?: string } = {}): Promise<{ tasks: Task[] }> {
+    const q = new URLSearchParams();
+    if (opts.team) q.set('team', opts.team);
+    return asJson(await request(`/tasks${q.size ? `?${q}` : ''}`));
+  },
+
+  async createTask(task: TaskEdit & { title: string; scope: string }): Promise<{ task: Task }> {
+    return asJson(await request('/tasks', { method: 'POST', body: task }));
+  },
+
+  async updateTask(task: Pick<Task, 'home' | 'taskId'>, edit: TaskEdit): Promise<{ task: Task }> {
+    return asJson(
+      await request(`/tasks/${encodeURIComponent(task.home)}/${encodeURIComponent(task.taskId)}`, { method: 'PATCH', body: edit }),
+    );
+  },
+
+  async deleteTask(task: Pick<Task, 'home' | 'taskId'>): Promise<void> {
+    await request(`/tasks/${encodeURIComponent(task.home)}/${encodeURIComponent(task.taskId)}`, { method: 'DELETE' });
   },
 
   /** Wakes the search server ahead of a search; the answer carries nothing. */

@@ -124,6 +124,11 @@ export interface MeetingItem {
   graphError?: string;
   graphExtractedAt?: string;
   graphCounts?: Record<string, number>;
+  /** Whether the meeting's to-dos were found (TaskExtractFn), and how many it has. */
+  tasksStatus?: 'DONE' | 'FAILED';
+  tasksError?: string;
+  tasksExtractedAt?: string;
+  taskCount?: number;
   /** When the meeting's passages were last written to the search index. */
   searchIndexedAt?: string;
   /** Passages stored per kind (title, note, transcript), so a delete can name them all. */

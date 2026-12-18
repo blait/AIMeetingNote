@@ -1,7 +1,7 @@
 # MONOLITH
 
-회의 녹음을 전사해 한국어 미팅노트로 정리하고, 회의를 가로질러 검색·관계 그래프(ONTOLOGY)로 엮는
-웹 도구. AWS 서버리스로 동작하고, 퍼블릭 엔드포인트는 CloudFront 
+회의 녹음을 전사해 한국어 미팅노트로 정리하고, 회의에서 나온 할 일을 TODO로 모으고, 회의를 가로질러
+검색·관계 그래프(ONTOLOGY)로 엮는 웹 도구. AWS 서버리스로 동작하고, 퍼블릭 엔드포인트는 CloudFront 
 
 ## 아키텍처
 
@@ -17,13 +17,14 @@
    Transcribe가 먼저 전사하고, GPU 서버(EC2 g5.xlarge, NVIDIA Nemotron)가 SSM 명령으로 정밀 전사·화자
    분리를 한다. SummarizeFn이 두 전사문을 Claude Opus 5.5(Bedrock)로 대조·보정하고 노트를 쓴다. GPU가
    꺼져 있으면 Transcribe만으로 노트를 만들고, ReaperFn이 10분마다 멈춘 회의를 다시 시작한다.
-3. **지식·검색 계층** — 노트가 끝나면 비동기로 두 가지가 돈다. ExtractGraphFn이 대상·관계·근거를
+3. **지식·검색·할 일** — 노트가 끝나면 비동기로 세 가지가 돈다. TaskExtractFn이 할 일(담당·기한·고객사)을
+   뽑아 DynamoDB의 그 회의 파티션에 넣는다. ExtractGraphFn이 대상·관계·근거를
    뽑아 Neptune(RDF)에 넣고(나갈 길 없는 VPC 안, GraphFn만 접근), SearchIndexFn이 제목·노트·전사문을
    문단으로 잘라 Titan 임베딩과 함께 OpenSearch Serverless에 넣는다. ApiFn과 MCP 서버는 그래프·검색을
    읽을 때 항상 "그 사용자가 읽을 수 있는 회의 ID"를 먼저 정하고 그 ID로만 묻는다. 그래프와 색인에는
    권한 정보가 없어서 공유·팀 변경이 다음 요청부터 바로 반영된다.
 
-자세한 구성(함수별 사양, 비용, 설계 이유)은 아래 [아키텍처](#아키텍처)와 [인프라 구성](#인프라-구성),
+자세한 구성(함수별 사양, 비용, 설계 이유)은 아래 [아키텍처](#아키텍처-1)와 [인프라 구성](#인프라-구성),
 측정 기록은 [docs/INFRASTRUCTURE.md](docs/INFRASTRUCTURE.md).
 
 두 개의 음성인식 엔진을 함께 돌리는 것이 이 프로젝트의 핵심이다 — NVIDIA Nemotron(음성 인식 +
@@ -61,6 +62,20 @@
   찾은 단어는 강조한다.
 - 입력하면 불러온 목록의 제목·미리보기로 먼저 거르고, 본문 결과가 도착하면 그것으로 바꾼다.
 - 볼 수 있는 회의만 찾는다(목록과 같은 규칙). 웹은 목록과 같은 최근 180일을 찾는다.
+
+**할 일 (TODO)**
+- 노트가 만들어지면 AI(Claude Opus 5.5)가 회의에서 누가 하기로 했거나 요청받은 일을 찾아 할 일로 넣는다.
+  할 일마다 담당, 기한, 고객사(회사), 프로젝트(게임·서비스)와 그 일이 나온 전사문 문장·시각이 붙는다.
+  「이번 주 금요일」 같은 말은 회의 날짜를 기준으로 날짜로 바꾼다.
+- 상단 「TODO」 탭. 고객사별로 묶여 보이고, 공유 범위·고객사·기간(회의 날짜)으로 거른다. 기한은
+  「지남 3일 / 오늘 / D-2」로 보인다.
+- 완료하면 목록에서 사라진다(지우지는 않으므로 「완료한 일 보기」와 되돌리기가 된다). 잘못 뽑힌 일은
+  삭제한다. 제목·내용·담당·기한·고객사·프로젝트는 누구나 고칠 수 있고, 직접 추가할 수도 있다.
+- 캘린더에 「회의 일정 / 할 일」 두 탭. 할 일 탭은 기한이 있는 할 일을 그날에 고객사 색으로 보여 준다.
+- 볼 수 있는 범위는 회의와 같다. 회의에서 나온 할 일은 그 회의를 볼 수 있는 사람만 보고 고칠 수 있고,
+  공유를 풀면 함께 안 보인다. 직접 추가한 할 일은 고른 팀(또는 나만 보기)에 속한다.
+- 노트를 다시 만들면 할 일도 다시 뽑는다. 사람이 고치거나 완료한 할 일은 그대로 두고, 같은 문장에서
+  나온 할 일은 다시 넣지 않는다.
 
 **일정과 공유**
 - 일별·주별·월별 캘린더. 접을 수 있고 기본 화면은 최근 노트 목록이다.
@@ -236,6 +251,7 @@ Cognito Hosted UI (로그인 — AWS 관리 도메인)
           │ 비동기 호출
           ▼
    ExtractGraphFn ── Opus 5.5 가 대상·관계·근거 추출 → 온톨로지·원문 대조 → GraphFn(put)
+   TaskExtractFn ── Opus 5.5(effort low)가 할 일·담당·기한·고객사 추출 → DynamoDB (MEETING#id / TASK#id)
 
    GraphFn (VPC, 외부 경로 없음) ──SPARQL 8182, IAM──> Neptune (RDF, 회의마다 named graph)
       ▲ ApiFn(GET /api/graph) · MCP 서버가 "읽을 수 있는 회의 ID 목록"을 넘겨 호출
@@ -316,7 +332,7 @@ JSON이 수백 KB로 DynamoDB 400KB 항목 한계를 넘는다.
 | CloudFront | PriceClass 200(서울 포함), OAC 3개(S3, API, MCP), `errorResponses` 없음 |
 | DynamoDB | 단일 테이블, on-demand, PK `pk` / SK `sk`, GSI1(팀·시각), TTL, PITR 35일 |
 | Cognito | 사용자 풀(자체가입 차단), Hosted UI(CLASSIC), 팀 = `team-*` 그룹, 관리자 = `admins` |
-| Lambda | 9개 · Node 22 · ARM64 · 로그 보존 14일 |
+| Lambda | 10개 · Node 22 · ARM64 · 로그 보존 14일 |
 | Lambda Web Function | MCP 서버 1개 · nodejs24.x · 초당 100요청 상한 · 실행 환경 최대 2개 |
 | Transcribe | batch, `ko-KR`, `ShowSpeakerLabels`, 최대 10명 |
 | Bedrock | `global.anthropic.claude-opus-5-5` (Converse API). 보정은 effort `low`, 노트는 `high` |
@@ -337,6 +353,7 @@ JSON이 수백 KB로 DynamoDB 400KB 항목 한계를 넘는다.
 | `ReaperFn` | 512MB | 300s | 멈춘 미팅 복구 |
 | `ExtractGraphFn` | 512MB | 900s | 관계 추출, 검증, 그래프 기록 (재시도 없음 — 실패는 `graphStatus: FAILED`) |
 | `GraphFn` | 512MB | 60s | Neptune에 닿는 유일한 함수. 쓰기·지우기·읽을 회의만 묶어 읽기 |
+| `TaskExtractFn` | 512MB | 300s | 회의의 할 일 추출 (재시도 없음 — 실패는 `tasksStatus: FAILED`) |
 | `SearchIndexFn` | 512MB | 300s | 검색 색인에 쓰는 유일한 함수. 회의를 문단으로 잘라 임베딩해 쓰고, 남은 문단·지운 회의를 정리 |
 
 ### 비용 (59분 회의 1건)
@@ -347,9 +364,10 @@ JSON이 수백 KB로 DynamoDB 400KB 항목 한계를 넘는다.
 | Bedrock (보정 + 노트) | ~$0.16 (Sonnet 5 시절 측정값. Opus 5.5로 바꾼 뒤 재측정 전) |
 | GPU g5.xlarge 전사 약 6분 (결합 파이프라인 실측 346초) | ~$0.10 |
 | Bedrock 관계 추출 (Opus 5.5, effort high) | ~$0.25 (이 회의가 아니라 회의 75건의 실측 중앙값, 최대 $0.66) |
+| Bedrock 할 일 추출 (Opus 5.5, effort low) | ~$0.08 (회의 81회 실측 중앙값, 최대 $0.25) |
 | Bedrock 검색 임베딩 (Titan V2, 1K 토큰당 $0.00002) | 반올림 오차 (기존 회의 75건 전부가 약 2센트, 추정) |
 | S3 · Lambda · DynamoDB · CloudFront | 반올림 오차 |
-| **합계** | **약 $0.86** |
+| **합계** | **약 $0.94** |
 
 **GPU 서버를 켜둔 시간이 실질적인 고정비다.** g5.xlarge는 $1.006/시간이므로 하루 종일이면
 $24다. 쓸 때만 켜는 것을 권한다:
@@ -500,6 +518,9 @@ COGNITO_ID_TOKEN=<admin token> MEETING_ID=<id> \
 .venv/bin/python scripts/verify-invite-and-preferences.py # 팀 생성·초대 범위·색상 저장 (임시 계정·팀)
 .venv/bin/python scripts/verify-graph-isolation.py  # 관계 그래프 격리 (임시 계정·팀, 합성 그래프)
 .venv/bin/python scripts/verify-search-isolation.py # 회의 검색 격리 23항목 (임시 계정·팀, 합성 회의)
+.venv/bin/python scripts/verify-task-isolation.py   # 할 일 격리·수정·회의 연동 27항목 (임시 계정·팀, 실제 추출 1회)
+npx esbuild api/test/tasks.manual.ts --bundle --platform=node --format=cjs \
+  --outfile=api/test/.tasks-test.cjs && node api/test/.tasks-test.cjs  # 할 일 파싱·날짜·재추출 규칙
 npx esbuild api/test/search.manual.ts --bundle --platform=node --format=cjs \
   --outfile=api/test/.search-test.cjs && node api/test/.search-test.cjs  # 문단 자르기·결과 합치기
 npx esbuild api/test/graph.manual.ts --bundle --platform=node --format=cjs \
@@ -514,6 +535,13 @@ npx esbuild api/test/graph.manual.ts --bundle --platform=node --format=cjs \
 `verify-search-isolation.py`는 웹 API와 MCP 양쪽에서 남의 팀·위조한 "나만 보기" 그룹의 회의가 검색되지
 않는지, 공유·팀 제외가 다음 검색에 바로 반영되는지, 노트·제목을 고치면 새 단어로 찾히는지, 회의를 지우면
 그 글이 색인에서 실제로 지워지는지(지운 뒤 레코드를 되살려도 안 찾히는지) 본다.
+
+`verify-task-isolation.py`는 남의 팀·위조한 "나만 보기" 그룹의 할 일이 안 보이고 고치거나 지울 수도
+없는지(있는지조차 알 수 없게 404), 공유를 걸고 풀거나 팀에서 빠지면 바로 반영되는지, 회의를 지우면 할 일도
+지워지는지 본다. 합성 회의 하나로 실제 추출도 돌려 「이번 주 금요일」(월요일 회의)이 그 금요일 날짜가 되는지,
+사람이 고친 할 일을 재추출이 덮지 않는지 확인한다.
+
+기존 회의의 할 일을 뽑을 때: `.venv/bin/python scripts/backfill-tasks.py [--dry-run]`
 
 기존 회의를 검색 색인에 넣을 때(또는 색인이 빠진 회의를 다시 할 때):
 
@@ -548,6 +576,7 @@ npx esbuild api/test/graph.manual.ts --bundle --platform=node --format=cjs \
 | 메타데이터·상태 | DynamoDB (본문 없음, 키와 500자 프리뷰만) |
 | AI 에이전트 연결 키 | DynamoDB — SHA-256 해시만. 평문은 발급 응답에 한 번만 |
 | 관계 그래프 | Neptune — 회의마다 named graph `urn:mn:graph:meeting:<meetingId>`. 회의를 지우면 함께 지운다 |
+| 할 일 | DynamoDB — 회의에서 나온 일은 `MEETING#<id>` / `TASK#<id>`, 직접 추가한 일은 `SCOPE#<팀>` / `TASK#<id>` |
 | 검색 색인 | OpenSearch Serverless `passages-v2` — 제목·노트·전사문의 문단 사본과 임베딩. 회의를 지우면 함께 지운다 |
 | 업로드 전 녹음 | 브라우저 IndexedDB (업로드 확인 후 삭제) |
 
@@ -582,6 +611,11 @@ npx esbuild api/test/graph.manual.ts --bundle --platform=node --format=cjs \
   먼저 거른 결과와 「검색 서버를 깨우는 중」을 보여 주고, 첫 시도가 시간 안에 못 끝나면 한 번 더 묻는다.
   깨어 있을 때는 중앙값 1.15초(16회, 이 Mac에서 CloudFront 경유). 항상 빠르게 하려면 최소 OCU를 두면
   되지만 그만큼 고정비가 생긴다.
+- **할 일은 AI가 뽑으므로 빠지거나 넘칠 수 있다.** 기존 회의 75건에서 408건을 뽑았다. 근거 문장은 407건이
+  전사문에서 확인됐지만 기한이 있는 것은 55건, 담당이 있는 것은 133건뿐이다(회의에서 말하지 않았기 때문).
+  프로젝트 이름은 음성 인식에 따라 갈릴 수 있다(예: 오딘/우딘). 고객사·프로젝트는 고쳐서 맞춘다.
+- **노트를 손으로 고쳐도 할 일은 다시 뽑지 않는다.** 「노트 재생성」 때만 다시 뽑는다. 목록은 최근 1년 회의의
+  할 일을 보여 준다.
 - **「뜻이 비슷한 곳」은 관련이 약할 수 있다.** 의미 검색은 기준값을 넘은 문단만 보여 주지만, 비슷한
   말투의 다른 이야기가 걸리기도 한다. 그래서 단어가 실제로 있는 결과와 따로 표시한다.
 - **관계 그래프는 노트를 만들 때 한 번 뽑는다.** 노트를 손으로 고치거나 화자 이름을 바꿔도 그래프는
