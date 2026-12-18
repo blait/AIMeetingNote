@@ -24,3 +24,7 @@ web/test/.*-test.cjs
 api/test/.*-test.cjs
 # CDK's lookup cache holds the account id; it is rebuilt on the next synth
 cdk.context.json
+
+# macOS app build output
+desktop/macos/build/
+desktop/macos/dist/
