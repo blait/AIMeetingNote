@@ -84,6 +84,12 @@ export function App({ config }: { config: AppConfig }) {
   const [taskFocus, setTaskFocus] = useState<{ home: string; taskId: string }>();
   /** The calendar shows meetings or tasks. */
   const [calTab, setCalTab] = useState<'meetings' | 'tasks'>('meetings');
+  /**
+   * On a phone the list and the reader take turns on the screen: tapping a meeting
+   * (or opening a panel) shows the reader, 「‹ 목록」 returns. Wider screens show both
+   * and ignore this.
+   */
+  const [pane, setPane] = useState<'list' | 'reader'>('list');
   const [savedColors, setSavedColors] = useState<Record<string, string>>({});
   const [scopeFilter, setScopeFilterState] = useState(() => localStorage.getItem(SCOPE_FILTER_KEY) ?? '');
   const setScopeFilter = useCallback((scope: string) => {
@@ -208,7 +214,20 @@ export function App({ config }: { config: AppConfig }) {
     setSelectedId(sorted[0]!.meetingId);
   }, [sorted, selectedId]);
 
-  const clearSelection = useCallback(() => setSelectedId(undefined), []);
+  const clearSelection = useCallback(() => {
+    setSelectedId(undefined);
+    setPane('list');
+  }, []);
+
+  /** Back to the list on a phone: whatever the reader showed is closed. */
+  const backToList = useCallback(() => {
+    setPane('list');
+    setShowTodo(false);
+    setShowGraph(false);
+    setShowAgents(false);
+    setShowInvite(false);
+    setShowAdmin(false);
+  }, []);
 
   /**
    * Opens a meeting from the list or the calendar.
@@ -220,6 +239,7 @@ export function App({ config }: { config: AppConfig }) {
    */
   const openMeeting = useCallback((m: MeetingSummary) => {
     setSelectedId(m.meetingId);
+    setPane('reader');
     setShowAgents(false);
     setShowInvite(false);
     setShowAdmin(false);
@@ -251,6 +271,8 @@ export function App({ config }: { config: AppConfig }) {
    */
   function openCalendar() {
     if (sorted.length > 0) setAnchorDay(kstDayKey(sorted[0]!.startUtc));
+    // Seven columns do not fit a phone; a day does.
+    if (mode === 'week' && window.matchMedia('(max-width: 700px)').matches) setMode('day');
     setShowCalendar(true);
   }
 
@@ -524,7 +546,7 @@ export function App({ config }: { config: AppConfig }) {
         </section>
       )}
 
-      <main className="main">
+      <main className={`main ${pane === 'reader' || showTodo || showGraph || showAgents || showInvite || showAdmin ? 'pane-reader' : 'pane-list'}`}>
         <MeetingList
           meetings={meetings}
           selectedId={selectedId}
@@ -540,6 +562,11 @@ export function App({ config }: { config: AppConfig }) {
         />
 
         <section className="reader">
+          <div className="mobile-back">
+            <button className="ghost small" onClick={backToList}>
+              ‹ 목록
+            </button>
+          </div>
           {showTodo ? (
             <TodoPanel
               tasks={tasks}
@@ -550,6 +577,7 @@ export function App({ config }: { config: AppConfig }) {
               onOpenMeeting={(meetingId) => {
                 setSelectedId(meetingId);
                 setShowTodo(false);
+                setPane('reader');
               }}
               onClose={() => setShowTodo(false)}
               focus={taskFocus}
@@ -560,6 +588,7 @@ export function App({ config }: { config: AppConfig }) {
               onOpenMeeting={(meetingId) => {
                 setSelectedId(meetingId);
                 setShowGraph(false);
+                setPane('reader');
               }}
               onClose={() => setShowGraph(false)}
             />

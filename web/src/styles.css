@@ -107,6 +107,8 @@ h3 { font-size: 13px; margin: 0; text-transform: uppercase; letter-spacing: 0.05
   display: flex;
   flex-direction: column;
   height: 100vh;
+  /* The visible height on phones, where 100vh includes the browser's toolbars. */
+  height: 100dvh;
   overflow: hidden;
 }
 
@@ -782,7 +784,8 @@ h3 { font-size: 13px; margin: 0; text-transform: uppercase; letter-spacing: 0.05
   /* The list becomes a short strip so the note keeps the screen. */
   .mlist { border-right: none; border-bottom: 1px solid var(--border); max-height: 210px; }
   .topbar { flex-wrap: wrap; }
-  .capture { order: 3; width: 100%; }
+  /* A full line of its own: `flex: 1` starts from zero width, which beats `width`. */
+  .capture { order: 3; flex: 1 1 100%; }
   .topbar-right { order: 2; }
   .panel { padding: 18px 16px 40px; }
   .capture-form { left: 16px; right: 16px; transform: none; width: auto; }
@@ -1242,3 +1245,49 @@ button.danger { color: #ff6b6b; }
 .taskweek-body .cell { min-height: 220px; border-right: 1px solid var(--border); padding: 6px; display: flex; flex-direction: column; gap: 4px; }
 .taskweek-body .cell:last-child { border-right: 0; }
 .task-cal-foot { padding: 8px 12px; }
+
+/* The 「‹ 목록」 bar exists only on phones. */
+.mobile-back { display: none; }
+
+/* -------------------------------------------------------------------- phone */
+@media (max-width: 700px) {
+  /* Top bar: logo and menus on one line, record and upload on the next. */
+  .topbar { padding: 8px 10px; gap: 8px 6px; flex-wrap: wrap; }
+  .brand .logo { width: 22px; height: 22px; }
+  .brand strong { font-size: 13px; letter-spacing: 0.08em; }
+  .topbar-right { order: 2; gap: 4px; margin-left: auto; }
+  .topbar-right > button, .topbar-right .menu-wrap > button { padding: 5px 8px; font-size: 12px; }
+  .capture { order: 3; flex: 1 1 100%; }
+  .capture-main { width: 100%; flex-wrap: nowrap; }
+  .capture-main > button { flex: 1; }
+  /* Nothing to drag files from on a phone. */
+  .capture .drag-hint { display: none; }
+
+  /* List or reader, one at a time. */
+  .main { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+  .mlist { max-height: none; border-bottom: none; }
+  .main.pane-list .reader { display: none; }
+  .main.pane-reader .mlist { display: none; }
+  .mobile-back {
+    display: flex; position: sticky; top: 0; z-index: 5;
+    padding: 6px 10px; background: var(--bg); border-bottom: 1px solid var(--border);
+  }
+  .panel { padding: 14px 14px 40px; }
+  .ph-row { gap: 8px; }
+  /* 「‹ 목록」 above already leads back; a second back button only confuses. */
+  .panel .back { display: none; }
+
+  /* Calendar spans the width. */
+  .calendar-drawer { margin: 0 0 8px; border-radius: 0; border-left: 0; border-right: 0; }
+  .cd-head { gap: 6px; padding: 8px; }
+  .cd-head strong { flex-basis: 100%; order: -1; text-align: left; }
+  .viewswitch { margin-left: 0; }
+
+  /* ONTOLOGY: details below the graph, not beside it. */
+  .graph-body { flex-direction: column; min-height: 0; }
+  .graph-canvas svg { min-height: 360px; }
+  .graph-side { width: auto; flex: none; max-height: none; }
+
+  .todo-detail { padding: 0 10px 10px 10px; }
+  .todo-toast { left: 10px; right: 10px; transform: none; bottom: 14px; }
+}

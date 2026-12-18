@@ -314,7 +314,7 @@ export function CaptureBar({
             <button className="ghost" onClick={() => fileInput.current?.click()}>
               파일 업로드
             </button>
-            <span className="hint">끌어다 놓기도 됩니다</span>
+            <span className="hint drag-hint">끌어다 놓기도 됩니다</span>
           </>
         )}
 
