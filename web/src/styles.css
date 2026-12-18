@@ -1212,9 +1212,10 @@ button.linklike:hover:not(:disabled) { background: none; text-decoration: underl
 }
 .todo-check:hover:not(:disabled) { border-color: var(--done); background: rgba(70, 185, 90, 0.15); }
 .todo-check.on { background: var(--done); border-color: var(--done); }
-.todo-main { flex: 1; min-width: 0; text-align: left; background: none; border: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; }
+/* Buttons do not wrap by default; a task row must, or a long title widens the page. */
+.todo-main { flex: 1; min-width: 0; text-align: left; background: none; border: 0; padding: 0; display: flex; flex-direction: column; gap: 3px; white-space: normal; }
 .todo-main:hover:not(:disabled) { background: none; }
-.todo-title { font-size: 14px; color: var(--text); }
+.todo-title { font-size: 14px; color: var(--text); overflow-wrap: anywhere; }
 .todo-meta { display: flex; flex-wrap: wrap; gap: 6px; font-size: 12px; color: var(--muted); align-items: center; }
 .todo-tag { padding: 0 6px; border-radius: 4px; background: var(--surface-3); color: var(--text-dim); }
 .todo-due { font-weight: 600; }
@@ -1262,6 +1263,9 @@ button.danger { color: #ff6b6b; }
   .capture-main > button { flex: 1; }
   /* Nothing to drag files from on a phone. */
   .capture .drag-hint { display: none; }
+
+  /* The screen never pans sideways: anything too wide is the bug to fix, not a reason to scroll. */
+  .reader, .mlist-body { overflow-x: hidden; }
 
   /* List or reader, one at a time. */
   .main { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
