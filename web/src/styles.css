@@ -1354,3 +1354,24 @@ button.danger { color: #ff6b6b; }
 .skel-node { position: absolute; width: 13%; min-width: 64px; height: 36px; border-radius: 8px; }
 
 .skel-lines > div { gap: 12px; padding: 6px 0; }
+
+/* ---------------------------------------------------------------- pull to refresh */
+/* The space a pull opens above the list or the reader. It follows the finger with no
+   transition, and eases shut (or to its resting height while spinning) on release. */
+.ptr {
+  display: flex; align-items: center; justify-content: center;
+  overflow: hidden; flex-shrink: 0; pointer-events: none;
+  color: var(--muted);
+}
+.ptr.idle, .ptr.refreshing { transition: height 0.22s ease; }
+.ptr-icon { flex-shrink: 0; transition: color 0.15s; }
+.ptr.ready .ptr-icon, .ptr.refreshing .ptr-icon { color: var(--accent); }
+.ptr.refreshing .ptr-icon { animation: ptr-spin 0.8s linear infinite; }
+@keyframes ptr-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .ptr.idle, .ptr.refreshing { transition: none; }
+  .ptr.refreshing .ptr-icon { animation: pulse 1.2s ease-in-out infinite; }
+}
+/* A pull at the top must not chain to the page, where the browser would bounce it or
+   start its own full reload. */
+.reader, .mlist-body { overscroll-behavior-y: contain; }

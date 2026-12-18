@@ -16,12 +16,15 @@ import { api } from '../api';
 import type { GraphEdge, GraphNode, GraphResponse } from '../api';
 import { scopeLabel } from '../scopes';
 import { GraphSkeleton } from './Skeleton';
+import type { ReloadHandle } from './PullToRefresh';
 
 interface Props {
   /** Scopes the user may filter to, as in the meeting list. */
   scopes: string[];
   onOpenMeeting: (meetingId: string) => void;
   onClose: () => void;
+  /** Where to put this panel's reload, for pull to refresh. */
+  reload?: ReloadHandle;
 }
 
 const TYPE: Record<GraphNode['type'], { label: string; stroke: string; fill: string; round: boolean }> = {
@@ -104,7 +107,7 @@ const fmtAt = (sec?: number) => {
 };
 const fmtDate = (iso: string) => new Date(iso).toLocaleDateString('ko-KR', { timeZone: 'Asia/Seoul', month: 'numeric', day: 'numeric' });
 
-export function GraphPanel({ scopes, onOpenMeeting, onClose }: Props) {
+export function GraphPanel({ scopes, onOpenMeeting, onClose, reload }: Props) {
   const [scope, setScope] = useState('');
   const [days, setDays] = useState(180);
   const [data, setData] = useState<GraphResponse>();
@@ -133,6 +136,29 @@ export function GraphPanel({ scopes, onOpenMeeting, onClose }: Props) {
       live = false;
     };
   }, [scope, days]);
+
+  // Pull to refresh: the same graph fetched again, without the skeleton, keeping the
+  // selection if that node is still there.
+  useEffect(() => {
+    if (!reload) return;
+    let live = true;
+    const fn = async () => {
+      try {
+        const g = await api.graph({ team: scope || undefined, days });
+        if (!live) return;
+        setData(g);
+        setError(undefined);
+        setSelected((id) => (id && g.nodes.some((n) => n.id === id) ? id : undefined));
+      } catch (err) {
+        if (live) setError((err as Error).message);
+      }
+    };
+    reload.current = fn;
+    return () => {
+      live = false;
+      if (reload.current === fn) reload.current = undefined;
+    };
+  }, [reload, scope, days]);
 
   const needle = query.trim().toLowerCase();
   const matches = (n: GraphNode) => !!needle && [n.name, ...n.aliases].some((x) => x.toLowerCase().includes(needle));
@@ -277,7 +303,8 @@ export function GraphPanel({ scopes, onOpenMeeting, onClose }: Props) {
       {error && <div className="alert error">{error}</div>}
 
       <div className="graph-body">
-        <div className="graph-canvas">
+        {/* Dragging pans the graph; it must not also pull to refresh. */}
+        <div className="graph-canvas" data-no-pull>
           {loading ? (
             <GraphSkeleton />
           ) : laid.nodes.length === 0 && mode.kind === 'search' ? (

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAuth } from 'react-oidc-context';
 import { api, setTokenProvider } from './api';
 import type { MeetingSummary, Session, Task } from './api';
@@ -19,6 +19,8 @@ import { TaskCalendar } from './components/TaskCalendar';
 import { TodoPanel } from './components/TodoPanel';
 import { MacAppDialog } from './components/MacAppDialog';
 import { MeetingSkeleton } from './components/Skeleton';
+import { PullIndicator, usePullToRefresh } from './components/PullToRefresh';
+import type { ReloadHandle } from './components/PullToRefresh';
 import { knownScopes, resolveColors } from './scopes';
 import { PasswordDialog } from './components/PasswordDialog';
 import { isTerminal } from './components/StatusBadge';
@@ -180,6 +182,22 @@ export function App({ config }: { config: AppConfig }) {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // Pull to refresh. The list refreshes the list; the reader refreshes the list too
+  // (the open meeting's title and status come from it) plus whatever the reader shows:
+  // tasks, or the open note or graph through the reload that panel registered.
+  const panelReload: ReloadHandle = useRef(undefined);
+  const refreshReader = useCallback(
+    () =>
+      Promise.all([
+        refresh(),
+        showTodo || (showCalendar && calTab === 'tasks') ? loadTasks() : undefined,
+        panelReload.current?.(),
+      ]),
+    [refresh, loadTasks, showTodo, showCalendar, calTab],
+  );
+  const listPull = usePullToRefresh(refresh);
+  const readerPull = usePullToRefresh(refreshReader);
 
   useEffect(() => {
     if (!auth.isAuthenticated) return;
@@ -577,9 +595,12 @@ export function App({ config }: { config: AppConfig }) {
           onSaveColors={saveColors}
           windowDays={LIST_WINDOW_DAYS}
           loading={loading && meetings.length === 0}
+          bodyRef={listPull.ref}
+          pull={<PullIndicator pull={listPull.pull} state={listPull.state} />}
         />
 
-        <section className="reader">
+        <section className="reader" ref={readerPull.ref}>
+          <PullIndicator pull={readerPull.pull} state={readerPull.state} />
           <div className="mobile-back">
             <button className="ghost small" onClick={backToList}>
               ‹ 목록
@@ -603,6 +624,7 @@ export function App({ config }: { config: AppConfig }) {
           ) : showGraph ? (
             <GraphPanel
               scopes={scopes}
+              reload={panelReload}
               onOpenMeeting={(meetingId) => {
                 setSelectedId(meetingId);
                 setShowGraph(false);
@@ -631,6 +653,7 @@ export function App({ config }: { config: AppConfig }) {
               session={session}
               scopeColors={scopeColors}
               onChanged={refresh}
+              reload={panelReload}
               // Stable across renders, so polling cannot re-render the panel through
               // a fresh closure on every pass.
               onClose={clearSelection}

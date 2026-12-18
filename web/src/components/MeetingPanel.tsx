@@ -8,6 +8,7 @@ import { StatusBadge } from './StatusBadge';
 import { Markdown } from './Markdown';
 import { ChatTranscript } from './ChatTranscript';
 import { PipelineProgress } from './PipelineProgress';
+import type { ReloadHandle } from './PullToRefresh';
 
 /**
  * The WYSIWYG editor is code-split: it is four times the size of the whole rest
@@ -27,6 +28,8 @@ interface Props {
   session?: Session;
   onChanged: () => void;
   onClose: () => void;
+  /** Where to put this panel's reload, for pull to refresh. */
+  reload?: ReloadHandle;
 }
 
 type Tab = 'note' | 'transcript';
@@ -58,6 +61,7 @@ export const MeetingPanel = memo(function MeetingPanel({
   scopeColors,
   onChanged,
   onClose,
+  reload,
 }: Props) {
   const [tab, setTab] = useState<Tab>('note');
   const [note, setNote] = useState<string>();
@@ -159,6 +163,38 @@ export const MeetingPanel = memo(function MeetingPanel({
       cancelled = true;
     };
   }, [tab, meeting.meetingId, meeting.status, note, turns]);
+
+  // Pull to refresh: fetch again, in place, what is shown or was loaded, so the tab and
+  // the scroll position stay. A note being edited is left alone; its draft is the user's.
+  useEffect(() => {
+    if (!reload) return;
+    let live = true;
+    const fn = async () => {
+      if (meeting.status !== 'DONE') return;
+      const id = meeting.meetingId;
+      const missing = (err: unknown) => {
+        if (err instanceof ApiError && err.status === 404) return undefined;
+        throw err;
+      };
+      try {
+        const [text, res] = await Promise.all([
+          (tab === 'note' || note !== undefined) && !editingNote ? api.note(id).catch(missing) : undefined,
+          tab === 'transcript' || turns !== undefined ? api.turns(id).catch(missing) : undefined,
+        ]);
+        if (!live) return;
+        if (text !== undefined) setNote(text);
+        if (res !== undefined) setTurns(res);
+        setError(undefined);
+      } catch (err) {
+        if (live) setError((err as Error).message);
+      }
+    };
+    reload.current = fn;
+    return () => {
+      live = false;
+      if (reload.current === fn) reload.current = undefined;
+    };
+  }, [reload, tab, meeting.meetingId, meeting.status, note, turns, editingNote]);
 
   async function run(fn: () => Promise<void>) {
     setBusy(true);

@@ -7,6 +7,7 @@
  * grouped by day.
  */
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode, Ref } from 'react';
 import { api } from '../api';
 import type { MeetingSummary, SearchPassage, SearchResponse } from '../api';
 import { scopeLabel, scopesOf } from '../scopes';
@@ -34,6 +35,10 @@ interface Props {
   windowDays: number;
   /** The first load is still under way: show placeholders, not "no meetings". */
   loading?: boolean;
+  /** The scrolling body, for pull to refresh. */
+  bodyRef?: Ref<HTMLDivElement>;
+  /** The pull-to-refresh indicator, shown above the rows. */
+  pull?: ReactNode;
 }
 
 /** Waits this long after the last keystroke before asking the server. */
@@ -108,6 +113,8 @@ export function MeetingList({
   onSaveColors,
   windowDays,
   loading,
+  bodyRef,
+  pull,
 }: Props) {
   /** The colour editor's working copy; undefined while it is closed. */
   const [draft, setDraft] = useState<Record<string, string>>();
@@ -269,7 +276,8 @@ export function MeetingList({
         )}
       </div>
 
-      <div className="mlist-body">
+      <div className="mlist-body" ref={bodyRef}>
+        {pull}
         {trimmed && (
           <div className="mlist-searchstate muted small">
             {current?.result
