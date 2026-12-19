@@ -1150,7 +1150,11 @@ button.back { margin-bottom: 8px; padding-left: 4px; }
 .graph-canvas svg { display: block; width: 100%; height: 100%; min-height: 480px; cursor: grab; touch-action: none; }
 .graph-canvas svg:active { cursor: grabbing; }
 .graph-canvas .empty { padding: 40px; text-align: center; }
-.graph-foot { position: absolute; left: 10px; bottom: 8px; pointer-events: none; }
+.graph-foot {
+  position: absolute; left: 10px; bottom: 8px; pointer-events: none;
+  /* Readable over the nodes it sits on. */
+  padding: 2px 6px; border-radius: 6px; background: rgba(22, 25, 31, 0.82);
+}
 .graph-scope-note {
   display: block;
   width: fit-content;
@@ -1276,6 +1280,8 @@ button.danger { color: #ff6b6b; }
     display: flex; position: sticky; top: 0; z-index: 5;
     padding: 6px 10px; background: var(--bg); border-bottom: 1px solid var(--border);
   }
+  /* It names where it goes, and a meeting title can be long. */
+  .mobile-back button { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .panel { padding: 14px 14px 40px; }
   .ph-row { gap: 8px; }
   /* 「‹ 목록」 above already leads back; a second back button only confuses. */
@@ -1287,9 +1293,14 @@ button.danger { color: #ff6b6b; }
   .cd-head strong { flex-basis: 100%; order: -1; text-align: left; }
   .viewswitch { margin-left: 0; }
 
-  /* ONTOLOGY: details below the graph, not beside it. */
-  .graph-body { flex-direction: column; min-height: 0; }
-  .graph-canvas svg { min-height: 360px; }
+  /* ONTOLOGY: details below the graph, not beside it. The graph keeps a height of
+     its own: as a flex child it shrank to nothing when the details appeared, and the
+     details covered it. With a node open it gives up some height so both fit. */
+  .graph-panel { height: auto; }
+  .graph-body { flex-direction: column; min-height: 0; scroll-margin-top: 54px; }
+  .graph-canvas { flex: none; height: clamp(300px, 52vh, 460px); }
+  .graph-body.has-side .graph-canvas { height: clamp(240px, 38vh, 340px); }
+  .graph-canvas svg { min-height: 0; }
   .graph-side { width: auto; flex: none; max-height: none; }
 
   .todo-detail { padding: 0 10px 10px 10px; }
@@ -1375,3 +1386,14 @@ button.danger { color: #ff6b6b; }
 /* A pull at the top must not chain to the page, where the browser would bounce it or
    start its own full reload. */
 .reader, .mlist-body { overscroll-behavior-y: contain; }
+
+/* ---------------------------------------------------------------- swipe back */
+/* The arrow that comes in from the left edge while swiping back. */
+.swipe-back {
+  position: fixed; left: 0; z-index: 60; width: 44px; height: 44px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center; pointer-events: none;
+  background: var(--surface-3); border: 1px solid var(--border-strong); color: var(--text);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+  transition: background 0.12s, border-color 0.12s;
+}
+.swipe-back.ready { background: var(--btn); border-color: var(--btn-edge); color: #fff; }

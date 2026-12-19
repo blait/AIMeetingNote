@@ -21,6 +21,8 @@ import { MacAppDialog } from './components/MacAppDialog';
 import { MeetingSkeleton } from './components/Skeleton';
 import { PullIndicator, usePullToRefresh } from './components/PullToRefresh';
 import type { ReloadHandle } from './components/PullToRefresh';
+import { SwipeBackIndicator, useSwipeBack } from './components/SwipeBack';
+import { ROOT, useMedia, useScreenHistory } from './screenHistory';
 import { knownScopes, resolveColors } from './scopes';
 import { PasswordDialog } from './components/PasswordDialog';
 import { isTerminal } from './components/StatusBadge';
@@ -32,6 +34,31 @@ const SCOPE_FILTER_KEY = 'meeting-stt:scope-filter';
 
 /** How far back the list reaches. Wide enough that "recent" is always populated. */
 const LIST_WINDOW_DAYS = 180;
+
+/** One phone screen, as kept in a history entry so going back can show it again. */
+interface ScreenSnap {
+  pane: 'list' | 'reader';
+  meetingId?: string;
+  panel?: 'todo' | 'graph' | 'agents' | 'invite' | 'admin';
+  /** The ONTOLOGY node whose details were open. */
+  node?: string;
+}
+
+const PANEL_LABELS: Record<string, string> = {
+  list: '목록',
+  todo: 'TODO',
+  graph: 'ONTOLOGY',
+  agents: 'AI 에이전트 연결',
+  invite: '팀 만들기 · 사용자 초대',
+  admin: '사용자 관리',
+};
+
+/** What the 「‹」 bar says: the screen it goes back to. */
+function backLabel(key: string | undefined, meetings: MeetingSummary[]): string {
+  if (!key) return '뒤로';
+  if (key.startsWith('m:')) return meetings.find((m) => m.meetingId === key.slice(2))?.title || '회의';
+  return PANEL_LABELS[key.split(':')[0]!] ?? '뒤로';
+}
 
 /**
  * Merges a freshly fetched list into the previous one, keeping object identity for
@@ -83,6 +110,8 @@ export function App({ config }: { config: AppConfig }) {
   const [showInvite, setShowInvite] = useState(false);
   const [showGraph, setShowGraph] = useState(false);
   const [showTodo, setShowTodo] = useState(false);
+  /** The ONTOLOGY node whose details are open. */
+  const [graphNode, setGraphNode] = useState<string>();
   const [tasks, setTasks] = useState<Task[]>();
   const [tasksError, setTasksError] = useState<string>();
   const [taskFocus, setTaskFocus] = useState<{ home: string; taskId: string }>();
@@ -243,15 +272,50 @@ export function App({ config }: { config: AppConfig }) {
     setPane('list');
   }, []);
 
-  /** Back to the list on a phone: whatever the reader showed is closed. */
-  const backToList = useCallback(() => {
-    setPane('list');
-    setShowTodo(false);
-    setShowGraph(false);
-    setShowAgents(false);
-    setShowInvite(false);
-    setShowAdmin(false);
+  // Going back on a phone (see screenHistory.ts). The screen is named by what the
+  // reader shows, in the order the reader picks it; the list is the root.
+  const phone = useMedia('(max-width: 700px)');
+  const panel: ScreenSnap['panel'] = showTodo
+    ? 'todo'
+    : showGraph
+      ? 'graph'
+      : showAgents
+        ? 'agents'
+        : showInvite
+          ? 'invite'
+          : showAdmin
+            ? 'admin'
+            : undefined;
+  // The reader with no meeting chosen is a moment, not a screen: a new recording
+  // clears the choice and the newest meeting is picked right after. Naming it would
+  // record a move to the list and back.
+  const screenKey = panel
+    ? panel === 'graph' && graphNode
+      ? `graph:${graphNode}`
+      : panel
+    : pane === 'list'
+      ? ROOT
+      : selectedId
+        ? `m:${selectedId}`
+        : undefined;
+  /** Shows a screen again; undefined is the list, with whatever the reader showed closed. */
+  const showScreen = useCallback((s?: ScreenSnap) => {
+    setPane(s?.pane ?? 'list');
+    if (s?.meetingId) setSelectedId(s.meetingId);
+    setShowTodo(s?.panel === 'todo');
+    setShowGraph(s?.panel === 'graph');
+    setShowAgents(s?.panel === 'agents');
+    setShowInvite(s?.panel === 'invite');
+    setShowAdmin(s?.panel === 'admin');
+    setGraphNode(s?.panel === 'graph' ? s.node : undefined);
   }, []);
+  const nav = useScreenHistory<ScreenSnap>(
+    screenKey,
+    { pane, meetingId: selectedId, panel, node: graphNode },
+    showScreen,
+    phone,
+  );
+  const swipe = useSwipeBack(phone && screenKey !== ROOT, nav.back);
 
   /**
    * Opens a meeting from the list or the calendar.
@@ -328,6 +392,7 @@ export function App({ config }: { config: AppConfig }) {
 
   return (
     <div className="app">
+      <SwipeBackIndicator drag={swipe} />
       <header className="topbar">
         <div className="brand">
           <img className="logo" src="/monolith.svg" alt="" />
@@ -366,6 +431,7 @@ export function App({ config }: { config: AppConfig }) {
             className={`ghost ${showGraph ? 'on' : ''}`}
             onClick={() => {
               setShowGraph(!showGraph);
+              setGraphNode(undefined);
               setShowTodo(false);
               setShowAgents(false);
               setShowInvite(false);
@@ -602,8 +668,8 @@ export function App({ config }: { config: AppConfig }) {
         <section className="reader" ref={readerPull.ref}>
           <PullIndicator pull={readerPull.pull} state={readerPull.state} />
           <div className="mobile-back">
-            <button className="ghost small" onClick={backToList}>
-              ‹ 목록
+            <button className="ghost small" onClick={nav.back}>
+              ‹ {backLabel(nav.backKey, meetings)}
             </button>
           </div>
           {showTodo ? (
@@ -625,6 +691,8 @@ export function App({ config }: { config: AppConfig }) {
             <GraphPanel
               scopes={scopes}
               reload={panelReload}
+              selected={graphNode}
+              onSelect={setGraphNode}
               onOpenMeeting={(meetingId) => {
                 setSelectedId(meetingId);
                 setShowGraph(false);

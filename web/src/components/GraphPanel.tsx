@@ -25,6 +25,13 @@ interface Props {
   onClose: () => void;
   /** Where to put this panel's reload, for pull to refresh. */
   reload?: ReloadHandle;
+  /**
+   * The node whose details are open. Held by the app, not here: on a phone each node
+   * opened is a screen of its own that going back returns to, even after a meeting
+   * opened from it closed this panel.
+   */
+  selected?: string;
+  onSelect: (nodeId?: string) => void;
 }
 
 const TYPE: Record<GraphNode['type'], { label: string; stroke: string; fill: string; round: boolean }> = {
@@ -107,7 +114,7 @@ const fmtAt = (sec?: number) => {
 };
 const fmtDate = (iso: string) => new Date(iso).toLocaleDateString('ko-KR', { timeZone: 'Asia/Seoul', month: 'numeric', day: 'numeric' });
 
-export function GraphPanel({ scopes, onOpenMeeting, onClose, reload }: Props) {
+export function GraphPanel({ scopes, onOpenMeeting, onClose, reload, selected, onSelect: setSelected }: Props) {
   const [scope, setScope] = useState('');
   const [days, setDays] = useState(180);
   const [data, setData] = useState<GraphResponse>();
@@ -116,7 +123,6 @@ export function GraphPanel({ scopes, onOpenMeeting, onClose, reload }: Props) {
   const [hidden, setHidden] = useState<Set<string>>(new Set());
   const [showUnconfirmed, setShowUnconfirmed] = useState(true);
   const [query, setQuery] = useState('');
-  const [selected, setSelected] = useState<string>();
   const [view, setView] = useState({ x: 0, y: 0, k: 1 });
   const drag = useRef<{ x: number; y: number; vx: number; vy: number } | undefined>(undefined);
   const svgRef = useRef<SVGSVGElement>(null);
@@ -129,7 +135,7 @@ export function GraphPanel({ scopes, onOpenMeeting, onClose, reload }: Props) {
     setError(undefined);
     api
       .graph({ team: scope || undefined, days })
-      .then((g) => live && (setData(g), setSelected(undefined)))
+      .then((g) => live && setData(g))
       .catch((err: Error) => live && setError(err.message))
       .finally(() => live && setLoading(false));
     return () => {
@@ -148,7 +154,7 @@ export function GraphPanel({ scopes, onOpenMeeting, onClose, reload }: Props) {
         if (!live) return;
         setData(g);
         setError(undefined);
-        setSelected((id) => (id && g.nodes.some((n) => n.id === id) ? id : undefined));
+        if (selected && !g.nodes.some((n) => n.id === selected)) setSelected(undefined);
       } catch (err) {
         if (live) setError((err as Error).message);
       }
@@ -158,7 +164,14 @@ export function GraphPanel({ scopes, onOpenMeeting, onClose, reload }: Props) {
       live = false;
       if (reload.current === fn) reload.current = undefined;
     };
-  }, [reload, scope, days]);
+  }, [reload, scope, days, selected, setSelected]);
+
+  // On a phone the details sit under the graph: bring the graph and them into view
+  // when a node opens, rather than leaving them below the fold.
+  const bodyRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (selected && window.matchMedia('(max-width: 700px)').matches) bodyRef.current?.scrollIntoView({ block: 'start' });
+  }, [selected]);
 
   const needle = query.trim().toLowerCase();
   const matches = (n: GraphNode) => !!needle && [n.name, ...n.aliases].some((x) => x.toLowerCase().includes(needle));
@@ -244,6 +257,18 @@ export function GraphPanel({ scopes, onOpenMeeting, onClose, reload }: Props) {
     return () => observer.disconnect();
   }, [hasDrawing]);
 
+  // On a phone, a node opened in the full drawing comes to the middle of the frame —
+  // which just got shorter to make room for its details, and would otherwise leave it
+  // at the edge. A drawing of only its neighbourhood is fitted to the frame anyway.
+  useEffect(() => {
+    const svg = svgRef.current;
+    const n = selected && mode.kind !== 'around' ? laid.nodes.find((x) => x.id === selected) : undefined;
+    if (!svg || !n || !window.matchMedia('(max-width: 700px)').matches) return;
+    const { width, height } = svg.getBoundingClientRect();
+    sized.current = { width, height }; // already placed for this size: no shift on resize
+    setView((v) => ({ ...v, x: width / 2 - n.x! * v.k, y: height / 2 - n.y! * v.k }));
+  }, [selected, laid, mode.kind]);
+
   // In a drawing of one neighbourhood everything is near; dimming is for the full view.
   const focus = selected && mode.kind === 'all' ? new Set([selected, ...laid.edges.filter((e) => idOf(e.source) === selected || idOf(e.target) === selected).flatMap((e) => [idOf(e.source), idOf(e.target)])]) : undefined;
   const sel = selected ? data?.nodes.find((n) => n.id === selected) : undefined;
@@ -265,7 +290,7 @@ export function GraphPanel({ scopes, onOpenMeeting, onClose, reload }: Props) {
       </p>
 
       <div className="graph-toolbar">
-        <select value={scope} onChange={(e) => setScope(e.target.value)} aria-label="공유 범위">
+        <select value={scope} onChange={(e) => (setScope(e.target.value), setSelected(undefined))} aria-label="공유 범위">
           <option value="">모든 공유 범위</option>
           {scopes.map((s) => (
             <option key={s} value={s}>
@@ -273,7 +298,7 @@ export function GraphPanel({ scopes, onOpenMeeting, onClose, reload }: Props) {
             </option>
           ))}
         </select>
-        <select value={days} onChange={(e) => setDays(Number(e.target.value))} aria-label="기간">
+        <select value={days} onChange={(e) => (setDays(Number(e.target.value)), setSelected(undefined))} aria-label="기간">
           {PERIODS.map((p) => (
             <option key={p.days} value={p.days}>
               {p.label}
@@ -302,7 +327,7 @@ export function GraphPanel({ scopes, onOpenMeeting, onClose, reload }: Props) {
 
       {error && <div className="alert error">{error}</div>}
 
-      <div className="graph-body">
+      <div className={`graph-body ${sel ? 'has-side' : ''}`} ref={bodyRef}>
         {/* Dragging pans the graph; it must not also pull to refresh. */}
         <div className="graph-canvas" data-no-pull>
           {loading ? (
