@@ -119,6 +119,17 @@ export class MeetingSttStack extends cdk.Stack {
         requireSymbols: true,
       },
       accountRecovery: cognito.AccountRecovery.EMAIL_ONLY,
+      // The code a forgotten-password reset sends (Cognito uses this template for
+      // it). With no self sign-up and a fixed email, that is all it is sent for.
+      userVerification: {
+        emailStyle: cognito.VerificationEmailStyle.CODE,
+        emailSubject: 'MONOLITH 인증 코드',
+        emailBody: [
+          'MONOLITH 인증 코드는 <b>{####}</b> 입니다.',
+          '',
+          '비밀번호 재설정을 요청하지 않으셨다면 이 메일은 무시하셔도 됩니다.',
+        ].join('<br>'),
+      },
       /**
        * Send through SES when a verified sender is configured.
        *
@@ -649,7 +660,11 @@ export class MeetingSttStack extends cdk.Stack {
      * one, and the page then falls back to its own near-black, so the primary
      * button's text came out black on navy. The form logo is drawn by
      * scripts/render-login-logo.mjs.
-     * The page is Korean because the app asks for it (`lang=ko`, web/src/main.tsx).
+     *
+     * The app no longer sends anyone here: it signs in on its own screen
+     * (web/src/components/SignIn.tsx), because this page's 14px fields make an
+     * iPhone zoom in and its font size is not among the settings. It stays as the
+     * pool's standard sign-in page, styled, for any client that does use it.
      */
     const loginAssets = path.join(__dirname, '../assets/login');
     const asset = (category: string, colorMode: string, extension: string, file: string) => ({

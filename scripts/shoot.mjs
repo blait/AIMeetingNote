@@ -50,28 +50,22 @@ page.on('console', (m) => {
 });
 page.on('pageerror', (e) => errors.push(`PAGEERROR: ${e.message.slice(0, 200)}`));
 
-/** Injects an OIDC session so the app renders as a signed-in user. */
+/**
+ * Puts the token where the app's auth library (Amplify) keeps a session, so the
+ * app renders as that user. The ID token stands in for the access token too: only
+ * its expiry is read, and the API authorises on the ID token.
+ */
 async function signIn() {
   await page.goto(BASE);
   const cfg = await page.evaluate(() => fetch('/config.json').then((r) => r.json()));
+  const user = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString())['cognito:username'];
   await page.evaluate(
-    ({ cfg, token }) => {
-      const key = `oidc.user:${cfg.cognitoAuthority}:${cfg.clientId}`;
-      localStorage.setItem(
-        key,
-        JSON.stringify({
-          id_token: token,
-          access_token: token,
-          token_type: 'Bearer',
-          // Only used to render the header; the API authorises on the token itself.
-          // Set SHOOT_EMAIL to match a real account when a screenshot needs to show
-          // owner-specific controls.
-          profile: { sub: 'local', email: process.env.SHOOT_EMAIL ?? 'you@example.com' },
-          expires_at: Math.floor(Date.now() / 1000) + 7200,
-        }),
-      );
+    ({ prefix, user, token }) => {
+      localStorage.setItem(`${prefix}.LastAuthUser`, user);
+      for (const kind of ['idToken', 'accessToken']) localStorage.setItem(`${prefix}.${user}.${kind}`, token);
+      localStorage.setItem(`${prefix}.${user}.clockDrift`, '0');
     },
-    { cfg, token },
+    { prefix: `CognitoIdentityServiceProvider.${cfg.clientId}`, user, token },
   );
 }
 

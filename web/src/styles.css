@@ -1397,3 +1397,26 @@ button.danger { color: #ff6b6b; }
   transition: background 0.12s, border-color 0.12s;
 }
 .swipe-back.ready { background: var(--btn); border-color: var(--btn-edge); color: #fff; }
+
+/* ---------------------------------------------------------------- sign-in */
+.signin { gap: 10px; }
+.signin-card {
+  width: 100%; max-width: 380px; margin-top: 10px; padding: 22px 22px 18px;
+  display: flex; flex-direction: column; gap: 12px; text-align: left;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+}
+.signin-card h2 { font-size: 18px; margin-bottom: 2px; }
+.signin-card label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; color: var(--text-dim); }
+.signin-card input:not([type='checkbox']) { width: 100%; padding: 10px 12px; font-size: 15px; }
+.signin-card .signin-check { flex-direction: row; align-items: center; gap: 8px; }
+.signin-card button.primary { width: 100%; margin-top: 4px; }
+.signin-card button.linklike { align-self: center; font-size: 13px; }
+.signin-notice { margin: 0; font-size: 13px; color: var(--text-dim); }
+.signin-error {
+  margin: 0; padding: 8px 10px; font-size: 13px; color: var(--text);
+  background: rgba(240, 85, 76, 0.11); border: 1px solid var(--failed); border-radius: var(--radius-sm);
+}
+.signin-hint { margin: -6px 0 0; font-size: 12px; color: var(--working); }
+.signin-rules { list-style: none; margin: -4px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; color: var(--muted); }
+.signin-rules li.ok { color: var(--done); }
+.signin-check input[type='checkbox'] { accent-color: var(--btn-edge); width: 16px; height: 16px; }

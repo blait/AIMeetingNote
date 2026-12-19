@@ -214,7 +214,7 @@ export interface MeetingSummary {
   failureReason?: string;
 }
 
-export type TokenProvider = () => string | undefined;
+export type TokenProvider = () => Promise<string | undefined> | string | undefined;
 
 let tokenProvider: TokenProvider = () => undefined;
 
@@ -251,7 +251,7 @@ async function request(
   init: { method?: string; body?: unknown } = {},
 ): Promise<Response> {
   const method = init.method ?? 'GET';
-  const token = tokenProvider();
+  const token = await tokenProvider();
   const headers: Record<string, string> = {};
   if (token) headers['X-Id-Token'] = token;
 

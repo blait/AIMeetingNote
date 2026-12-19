@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useAuth } from 'react-oidc-context';
 import { api, setTokenProvider } from './api';
+import { idToken, useAuth } from './auth';
+import { SignIn } from './components/SignIn';
 import type { MeetingSummary, Session, Task } from './api';
 import type { AppConfig } from './config';
 import { kstDayKey, kstToday, monthDays, rangeFor, rangeLabel, shift, weekDays } from './time';
@@ -96,6 +97,7 @@ function reconcileList(
 
 export function App({ config }: { config: AppConfig }) {
   const auth = useAuth();
+  const signedIn = auth.status === 'signedIn';
 
   const [meetings, setMeetings] = useState<MeetingSummary[]>([]);
   const [selectedId, setSelectedId] = useState<string>();
@@ -142,10 +144,8 @@ export function App({ config }: { config: AppConfig }) {
   const [mode, setMode] = useState<ViewMode>('week');
   const [anchorDay, setAnchorDay] = useState(kstToday);
 
-  // The API client reads the token through this, so it always gets a fresh one.
-  useEffect(() => {
-    setTokenProvider(() => auth.user?.id_token);
-  }, [auth.user]);
+  // The API client asks for the token on every call; Amplify refreshes it when due.
+  useEffect(() => setTokenProvider(idToken), []);
 
   // Escape leaves whatever is open, which is the first thing people try.
   useEffect(() => {
@@ -175,15 +175,15 @@ export function App({ config }: { config: AppConfig }) {
     }
   }, []);
   useEffect(() => {
-    if (auth.isAuthenticated && (showTodo || (showCalendar && calTab === 'tasks'))) void loadTasks();
-  }, [auth.isAuthenticated, showTodo, showCalendar, calTab, loadTasks]);
+    if (signedIn && (showTodo || (showCalendar && calTab === 'tasks'))) void loadTasks();
+  }, [signedIn, showTodo, showCalendar, calTab, loadTasks]);
 
   // What agents connect to. From the configured origin rather than the page's, so
   // a local dev server does not hand out its own address.
   const mcpUrl = useMemo(() => `${new URL(config.redirectUri).origin}/mcp`, [config.redirectUri]);
 
   const refresh = useCallback(async () => {
-    if (!auth.isAuthenticated) return;
+    if (!signedIn) return;
     try {
       const now = Date.now();
       const dayMs = 24 * 60 * 60 * 1000;
@@ -206,7 +206,7 @@ export function App({ config }: { config: AppConfig }) {
     } finally {
       setLoading(false);
     }
-  }, [auth.isAuthenticated]);
+  }, [signedIn]);
 
   useEffect(() => {
     void refresh();
@@ -229,14 +229,14 @@ export function App({ config }: { config: AppConfig }) {
   const readerPull = usePullToRefresh(refreshReader);
 
   useEffect(() => {
-    if (!auth.isAuthenticated) return;
+    if (!signedIn) return;
     void api.session().then(setSession).catch(() => undefined);
     // Colours are decoration: without them the defaults apply, so a failure is quiet.
     void api
       .preferences()
       .then((p) => setSavedColors(p.scopeColors))
       .catch(() => undefined);
-  }, [auth.isAuthenticated]);
+  }, [signedIn]);
 
   const scopes = useMemo(() => knownScopes(session?.teams ?? [], meetings), [session?.teams, meetings]);
   const scopeColors = useMemo(() => resolveColors(scopes, savedColors), [scopes, savedColors]);
@@ -364,31 +364,8 @@ export function App({ config }: { config: AppConfig }) {
     setShowCalendar(true);
   }
 
-  if (auth.isLoading) return <div className="center">로그인 확인 중…</div>;
-
-  if (auth.error) {
-    return (
-      <div className="center">
-        <p>인증 오류: {auth.error.message}</p>
-        <button className="primary" onClick={() => void auth.signinRedirect()}>
-          다시 로그인
-        </button>
-      </div>
-    );
-  }
-
-  if (!auth.isAuthenticated) {
-    return (
-      <div className="center landing">
-        <img className="logo big" src="/monolith.svg" alt="" />
-        <h1 className="wordmark">MONOLITH</h1>
-        <p className="muted">회의를 녹음하면 전사하고 미팅노트를 만들어 드립니다.</p>
-        <button className="primary big" onClick={() => void auth.signinRedirect()}>
-          로그인
-        </button>
-      </div>
-    );
-  }
+  if (auth.status === 'loading') return <div className="center">로그인 확인 중…</div>;
+  if (!signedIn) return <SignIn />;
 
   return (
     <div className="app">
@@ -531,15 +508,7 @@ export function App({ config }: { config: AppConfig }) {
                     </button>
                   )}
                   <button
-                    onClick={() => {
-                      // Cognito's discovery document omits end_session_endpoint,
-                      // so signoutRedirect() can fail; redirect to /logout.
-                      void auth.removeUser();
-                      const url = new URL(`${config.cognitoDomain}/logout`);
-                      url.searchParams.set('client_id', config.clientId);
-                      url.searchParams.set('logout_uri', config.redirectUri);
-                      window.location.href = url.toString();
-                    }}
+                    onClick={() => void auth.signOut()}
                   >
                     로그아웃
                   </button>

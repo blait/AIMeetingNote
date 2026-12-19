@@ -258,7 +258,7 @@ claude mcp list
 AI 에이전트 ──HTTPS──────────────┘─ /mcp     → Lambda Web Function [IamAuth + OAC always-amz-auth]
                                               └─ Authorization: Bearer <연결 키> 검증
 
-Cognito Hosted UI (로그인 — AWS 관리 도메인)
+로그인: 앱 화면에서 Cognito 사용자 풀에 직접(SRP, Amplify Auth) — 비밀번호는 브라우저 밖으로 안 나감
 
 업로드: POST /api/uploads → presigned PUT → S3 uploads/
           │ S3 → EventBridge (Object Created)
@@ -355,7 +355,7 @@ JSON이 수백 KB로 DynamoDB 400KB 항목 한계를 넘는다.
 | S3 | 2개 버킷(정적 사이트, 데이터). 모두 `BLOCK_ALL`, SSE-S3, HTTPS 강제 |
 | CloudFront | PriceClass 200(서울 포함), OAC 3개(S3, API, MCP), `errorResponses` 없음 |
 | DynamoDB | 단일 테이블, on-demand, PK `pk` / SK `sk`, GSI1(팀·시각), TTL, PITR 35일 |
-| Cognito | 사용자 풀(자체가입 차단), Hosted UI(CLASSIC), 팀 = `team-*` 그룹, 관리자 = `admins` |
+| Cognito | 사용자 풀(Essentials, 자체가입 차단), 앱 안 로그인(SRP), 팀 = `team-*` 그룹, 관리자 = `admins`. 관리형 로그인 페이지도 앱 색으로 꾸며 두었지만 앱은 쓰지 않음 |
 | Lambda | 10개 · Node 22 · ARM64 · 로그 보존 14일 |
 | Lambda Web Function | MCP 서버 1개 · nodejs24.x · 초당 100요청 상한 · 실행 환경 최대 2개 |
 | Transcribe | batch, `ko-KR`, `ShowSpeakerLabels`, 최대 10명 |

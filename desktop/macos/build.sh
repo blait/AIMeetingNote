@@ -2,7 +2,8 @@
 # Builds MONOLITH.app (Apple Silicon + Intel) and a .dmg installer.
 #
 #   SITE_URL=https://<배포 도메인> desktop/macos/build.sh          # → desktop/macos/dist/MONOLITH-<version>.dmg
-#   SITE_URL=...  MONOLITH_TOKEN_FILE=... desktop/macos/build.sh --test   # also launch it and check the page loads
+#   SITE_URL=...  [MONOLITH_EMAIL=... MONOLITH_PASSWORD_FILE=...] desktop/macos/build.sh --test
+#     # also launch it and check the page loads; with an account, sign in through the form
 #
 # SITE_URL is the stack output SiteUrl. Needs only the Xcode command line tools
 # (swiftc, iconutil, codesign, hdiutil). The app is ad-hoc signed, not notarized

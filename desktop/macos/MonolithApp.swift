@@ -39,7 +39,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         buildMenu()
 
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .default() // keeps the sign-in and local recordings between launches
+        // The real store keeps the sign-in and local recordings between launches. The
+        // self test gets a throwaway one: it signs in a test account, and doing that
+        // in the real store left that account's session behind for the person using
+        // the app on the same Mac.
+        config.websiteDataStore = selfTest ? .nonPersistent() : .default()
         config.mediaTypesRequiringUserActionForPlayback = []
         config.applicationNameForUserAgent = "MONOLITH-Mac/\(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") ?? "1")"
 
@@ -319,19 +323,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         }
     }
 
+    /// Signs in through the app's own sign-in form, as a person would, when the test
+    /// is given an account (MONOLITH_EMAIL, and MONOLITH_PASSWORD_FILE holding its
+    /// password): proves sign-in works inside this web view, not only in a browser.
     private func signInIfAsked() {
         let env = ProcessInfo.processInfo.environment
-        guard let file = env["MONOLITH_TOKEN_FILE"], let token = try? String(contentsOfFile: file, encoding: .utf8) else { finishSelfTest(); return }
-        let email = env["MONOLITH_EMAIL"] ?? "probe@example.invalid"
+        guard let email = env["MONOLITH_EMAIL"], let file = env["MONOLITH_PASSWORD_FILE"],
+              let password = try? String(contentsOfFile: file, encoding: .utf8) else { finishSelfTest(); return }
         let inject = """
-        fetch('/config.json').then(r => r.json()).then(c => {
-          localStorage.setItem(`oidc.user:${c.cognitoAuthority}:${c.clientId}`, JSON.stringify({
-            id_token: \(token.trimmingCharacters(in: .whitespacesAndNewlines).debugDescription), access_token: 'x', token_type: 'Bearer',
-            profile: { sub: 'probe', email: \(email.debugDescription) }, expires_at: Math.floor(Date.now()/1000) + 3600 }));
-          location.reload(); }); true
+        (() => {
+          const set = (el, v) => {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v);
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+          };
+          set(document.querySelector('.signin-card input[name=username]'), \(email.debugDescription));
+          set(document.querySelector('.signin-card input[name=password]'), \(password.trimmingCharacters(in: .whitespacesAndNewlines).debugDescription));
+          setTimeout(() => document.querySelector('.signin-card button[type=submit]').click(), 100);
+          return true;
+        })()
         """
         webView.evaluateJavaScript(inject) { [self] _, _ in
-            poll("document.querySelectorAll('.mlist-item').length > 0", seconds: 25) { [self] ok in
+            poll("!!document.querySelector('.topbar') && !document.querySelector('.signin-card')", seconds: 25) { [self] ok in
                 report["signedIn"] = ok
                 webView.evaluateJavaScript("document.querySelectorAll('.mlist-item').length") { [self] n, _ in
                     report["meetings"] = n ?? 0
