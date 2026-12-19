@@ -16,6 +16,8 @@ const oidcConfig: AuthProviderProps = {
   post_logout_redirect_uri: config.redirectUri,
   response_type: 'code', // authorization code + PKCE
   scope: 'openid email profile',
+  // The Cognito sign-in page in Korean (managed login; see LoginBranding in the stack).
+  extraQueryParams: { lang: 'ko' },
   userStore: new WebStorageStateStore({ store: window.localStorage }),
   // Strip ?code=&state= from the URL after the redirect so a refresh doesn't
   // replay a spent authorization code.

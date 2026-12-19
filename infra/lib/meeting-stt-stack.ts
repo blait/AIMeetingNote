@@ -21,6 +21,7 @@ import {
 } from 'aws-cdk-lib';
 import { Construct } from 'constructs';
 import { buildSync } from 'esbuild';
+import { readFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { WebFunction } from './web-function';
 
@@ -105,6 +106,9 @@ export class MeetingSttStack extends cdk.Stack {
       // anyone on the internet could register at the Hosted UI and receive a
       // valid JWT for this API.
       selfSignUpEnabled: false,
+      // Managed login, the sign-in page in the app's own look and in Korean, needs
+      // this plan. Free within its monthly-active-user free tier.
+      featurePlan: cognito.FeaturePlan.ESSENTIALS,
       signInAliases: { email: true },
       standardAttributes: { email: { required: true, mutable: false } },
       passwordPolicy: {
@@ -151,9 +155,9 @@ export class MeetingSttStack extends cdk.Stack {
 
     const userPoolDomain = userPool.addDomain('Domain', {
       cognitoDomain: { domainPrefix: `meeting-stt-${this.account}` },
-      // Managed login v2 additionally requires a branding style and an
-      // Essentials-or-higher feature plan; without both the hosted page errors.
-      managedLoginVersion: cognito.ManagedLoginVersion.CLASSIC_HOSTED_UI,
+      // Managed login: needs the Essentials plan (set on the pool) and a branding
+      // style for the app client (LoginBranding below), or the page errors.
+      managedLoginVersion: cognito.ManagedLoginVersion.NEWER_MANAGED_LOGIN,
     });
 
     // --------------------------------------------------------------- compute
@@ -633,6 +637,42 @@ export class MeetingSttStack extends cdk.Stack {
       accessTokenValidity: Duration.hours(8),
       refreshTokenValidity: Duration.days(30),
     });
+
+    /**
+     * The sign-in page's look: the app's dark palette and the MONOLITH logo.
+     *
+     * branding.json is Cognito's own complete default settings document (fetched with
+     * DescribeManagedLoginBranding, ReturnMergedResources) with the colours replaced
+     * by the app's; a complete document because Cognito does not merge a partial one
+     * with its defaults. Dark-mode white is written fefefe, not ffffff: Cognito
+     * leaves a dark-mode value out of the page's CSS when it equals the light-mode
+     * one, and the page then falls back to its own near-black, so the primary
+     * button's text came out black on navy. The form logo is drawn by
+     * scripts/render-login-logo.mjs.
+     * The page is Korean because the app asks for it (`lang=ko`, web/src/main.tsx).
+     */
+    const loginAssets = path.join(__dirname, '../assets/login');
+    const asset = (category: string, colorMode: string, extension: string, file: string) => ({
+      category,
+      colorMode,
+      extension,
+      bytes: readFileSync(file).toString('base64'),
+    });
+    const loginBranding = new cognito.CfnManagedLoginBranding(this, 'LoginBranding', {
+      userPoolId: userPool.userPoolId,
+      clientId: userPoolClient.userPoolClientId,
+      useCognitoProvidedValues: false,
+      settings: JSON.parse(readFileSync(path.join(loginAssets, 'branding.json'), 'utf8')),
+      assets: [
+        asset('FORM_LOGO', 'DARK', 'PNG', path.join(loginAssets, 'form-logo-dark.png')),
+        asset('FORM_LOGO', 'LIGHT', 'PNG', path.join(loginAssets, 'form-logo-light.png')),
+        asset('FAVICON_SVG', 'DARK', 'SVG', path.join(__dirname, '../../web/public/monolith.svg')),
+        asset('FAVICON_SVG', 'LIGHT', 'SVG', path.join(__dirname, '../../web/public/monolith.svg')),
+      ],
+    });
+    // The style exists before the domain switches to managed login, so the page
+    // never serves without one.
+    userPoolDomain.node.addDependency(loginBranding);
 
     /**
      * A server-only client used solely to verify a user's current password before
