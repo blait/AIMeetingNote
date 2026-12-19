@@ -9,7 +9,7 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { confirmResetPassword, confirmSignIn, resetPassword, signIn } from 'aws-amplify/auth';
-import { useAuth } from '../auth';
+import { keepSignedIn, setKeepSignedIn, useAuth } from '../auth';
 
 type Step = 'signIn' | 'newPassword' | 'forgot' | 'reset';
 
@@ -65,6 +65,7 @@ export function SignIn() {
   const [again, setAgain] = useState('');
   const [code, setCode] = useState('');
   const [show, setShow] = useState(false);
+  const [keep, setKeep] = useState(keepSignedIn);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const [notice, setNotice] = useState<string>();
@@ -135,7 +136,15 @@ export function SignIn() {
       <h1 className="wordmark">MONOLITH</h1>
 
       {step === 'signIn' && (
-        <form className="signin-card" onSubmit={(e) => run(e, async () => proceed((await signIn({ username, password })).nextStep))}>
+        <form
+          className="signin-card"
+          onSubmit={(e) =>
+            run(e, async () => {
+              setKeepSignedIn(keep); // before signing in: it decides where the tokens are kept
+              proceed((await signIn({ username, password })).nextStep);
+            })
+          }
+        >
           <h2>로그인</h2>
           {notice && <p className="signin-notice">{notice}</p>}
           <label>
@@ -146,9 +155,17 @@ export function SignIn() {
             비밀번호
             <input type={show ? 'text' : 'password'} name="password" autoComplete="current-password" required value={password} onChange={(e) => setPassword(e.target.value)} />
           </label>
-          <label className="signin-check">
-            <input type="checkbox" checked={show} onChange={(e) => setShow(e.target.checked)} /> 비밀번호 보기
-          </label>
+          <div className="signin-checks">
+            <label className="signin-check">
+              <input type="checkbox" name="keep" checked={keep} onChange={(e) => setKeep(e.target.checked)} /> 로그인 유지
+            </label>
+            <label className="signin-check">
+              <input type="checkbox" checked={show} onChange={(e) => setShow(e.target.checked)} /> 비밀번호 보기
+            </label>
+          </div>
+          <p className="signin-hint keep">
+            {keep ? '다음에 열면 자동으로 로그인됩니다(30일).' : '이 창을 닫으면 로그아웃됩니다. 함께 쓰는 컴퓨터라면 꺼 두세요.'}
+          </p>
           {error && <p className="signin-error" role="alert">{error}</p>}
           <button className="primary big" type="submit" disabled={busy}>
             {busy ? '로그인 중…' : '로그인'}

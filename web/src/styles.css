@@ -1420,3 +1420,5 @@ button.danger { color: #ff6b6b; }
 .signin-rules { list-style: none; margin: -4px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: 12px; color: var(--muted); }
 .signin-rules li.ok { color: var(--done); }
 .signin-check input[type='checkbox'] { accent-color: var(--btn-edge); width: 16px; height: 16px; }
+.signin-checks { display: flex; flex-wrap: wrap; gap: 6px 18px; }
+.signin-hint.keep { margin: -6px 0 0; color: var(--muted); }

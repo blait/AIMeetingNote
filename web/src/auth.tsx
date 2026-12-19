@@ -6,20 +6,38 @@
  * and at 14px an iPhone zooms into its fields on every tap; opened from the home
  * screen it also left the app for a separate browser sheet. Amplify Auth talks to
  * the user pool directly instead: SRP, so the password itself never leaves the
- * browser; tokens kept in localStorage (as the OIDC client kept them before) and
- * refreshed by Amplify.
+ * browser; tokens refreshed by Amplify.
+ *
+ * 「로그인 유지」 decides where the tokens live. Kept: localStorage, so the app opens
+ * signed in until the refresh token runs out (its validity, 30 days, counted from
+ * the sign-in: Cognito never extends it, even with rotation). Not kept:
+ * sessionStorage, so closing the tab, the browser or the app signs out.
  */
 import { Amplify } from 'aws-amplify';
 import { fetchAuthSession, signOut as amplifySignOut } from 'aws-amplify/auth';
-import { Hub } from 'aws-amplify/utils';
+import { cognitoUserPoolsTokenProvider } from 'aws-amplify/auth/cognito';
+import { defaultStorage, Hub, sessionStorage } from 'aws-amplify/utils';
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { AppConfig } from './config';
+
+/** The device's 「로그인 유지」 choice, remembered for the next sign-in. On unless turned off. */
+const KEEP_KEY = 'monolith:keep-signed-in';
+export const keepSignedIn = () => localStorage.getItem(KEEP_KEY) !== '0';
+
+/** Chooses where the next sign-in's tokens go. Call before signing in. */
+export function setKeepSignedIn(keep: boolean) {
+  localStorage.setItem(KEEP_KEY, keep ? '1' : '0');
+  cognitoUserPoolsTokenProvider.setKeyValueStorage(keep ? defaultStorage : sessionStorage);
+  // Not kept: nothing of an earlier session may stay behind in the lasting store.
+  if (!keep) for (const key of Object.keys(localStorage)) if (key.startsWith('CognitoIdentityServiceProvider.')) localStorage.removeItem(key);
+}
 
 export function configureAuth(config: AppConfig) {
   Amplify.configure({
     Auth: { Cognito: { userPoolId: config.userPoolId, userPoolClientId: config.clientId, loginWith: { email: true } } },
   });
+  cognitoUserPoolsTokenProvider.setKeyValueStorage(keepSignedIn() ? defaultStorage : sessionStorage);
   // Tokens the hosted-page sign-in left behind. Nothing reads them any more.
   for (const key of Object.keys(localStorage)) if (key.startsWith('oidc.')) localStorage.removeItem(key);
 }
