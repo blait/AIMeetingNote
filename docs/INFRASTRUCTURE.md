@@ -520,6 +520,26 @@ Hugging Face에서 직접 받는다.
 
 ---
 
+### Cohere Transcribe 2.0 (비교용 — 파이프라인은 쓰지 않는다)
+
+`/opt/cohere`에 따로 설치했다. 운영 환경(`/opt/qwen`, `/opt/nemo-speech`)과 섞이지 않는다.
+
+```bash
+uv venv /opt/cohere --python 3.12
+uv pip install --python /opt/cohere/bin/python "transformers[torch,audio]>=5.27.0" soundfile
+# gpu/cohere_run.py → /opt/cohere/run.py (nemotron_run.py와 같은 방법으로 보낸다)
+/opt/cohere/bin/python -c "from huggingface_hub import snapshot_download as s; s('CohereLabs/cohere-transcribe-2.0')"
+```
+
+`/opt/qwen/run.py`와 같은 형태다(240초 단위, `run.py <audio.wav> <out.txt>`). 35초가 넘는 음성은
+모델이 다시 나눠 조각마다 한 줄씩 돌려주므로, 첫 줄만 읽으면 나머지를 잃는다 — 전부 순서대로 잇는다.
+
+우리 회의로 엔진을 견주는 건 `scripts/meeting-asr-compare.py`다(`server 회의ID…` → `fetch` →
+`clips-transcribe` → `judge` → `report`). 서버 단계는 작업마다 `gpu.lock`을 잡았다 놓아, 그사이
+올라온 회의가 한 단계만 기다린다.
+
+---
+
 ## 8. GPU 없이 쓰기
 
 `QWEN_SERVER_TAG`를 빈 값으로 배포하거나 서버를 정지해 두면 정밀 전사 단계를 건너뛴다.

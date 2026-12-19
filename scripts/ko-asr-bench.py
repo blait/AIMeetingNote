@@ -118,10 +118,13 @@ def run_cohere(repo: str, paths: list[Path]) -> list[str]:
     print(f"  {repo} on {model.device}, {model.dtype}", flush=True)
     out = []
     for i, p in enumerate(paths):
-        inputs = processor.apply_transcription_request(str(p), language="ko").to(model.device, dtype=model.dtype)
+        inputs = processor.apply_transcription_request(str(p), language="ko")
+        # Audio over 35 s comes back as several pieces, one row each: all of them, in order.
+        order = [k for _, k in inputs.pop("audio_chunk_index")]
         with torch.inference_mode():
-            ids = model.generate(**inputs)
-        out.append(processor.decode(ids, skip_special_tokens=True)[0].strip())
+            ids = model.generate(**inputs.to(model.device, dtype=model.dtype))
+        pieces = processor.decode(ids, skip_special_tokens=True)
+        out.append(" ".join(t.strip() for _, t in sorted(zip(order, pieces))).strip())
         if (i + 1) % 25 == 0:
             print(f"    {i + 1}/{len(paths)}", flush=True)
     return out
