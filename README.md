@@ -418,19 +418,28 @@ $1 안팎이다(추정). 대신 한동안 안 쓰다가 하는 첫 검색은 느
 
 ## 측정 결과
 
-### 공개 라벨링셋 (zeroth-korean 200개, CC BY 4.0)
+### 공개 라벨링셋 — 한국어 CER (같은 문장, 같은 채점)
 
-| 순위 | 모델 | CER | 환각(과생성) |
-|---|---|---|---|
-| 1 | **Qwen3-ASR-1.7B** | **3.64%** | 1/200 |
-| 2 | AWS Transcribe | 4.34% | 1/200 |
-| 3 | Whisper large-v3-turbo | 4.43% | 1/200 |
-| 4 | NVIDIA Nemotron 3.5 ASR (0.6B) | 5.02% | 1/200 |
-| 5 | Whisper large-v3 | 10.23% | **17/200** |
+두 세트 모두 사람이 받아 적은 정답이 있는 **낭독** 음성이다. 정규화는 구두점·띄어쓰기 제거와
+숫자 표기 통일. FLEURS는 정답에 "2019년", "비슈케크(Bishkek)", "70km"처럼 말한 대로가 아닌
+표기가 섞여 있어, 그런 문장을 뺀 136개를 기준으로 하고 200개 전체도 함께 적었다.
 
-Nemotron 3.5 ASR은 모델 카드가 보고하는 설정(ko-KR 프롬프트, 1.12초 청크 — 가장 정확한
-설정)으로 쟀다. 카드의 한국어 수치(FLEURS CER 7.12%)는 데이터셋·정규화가 달라 위 표와
-나란히 놓을 수 없다.
+| 모델 | 가중치 | Zeroth 200 | FLEURS 136 | FLEURS 200 전체 |
+|---|---|---|---|---|
+| Cohere Transcribe 2.0 (2B) | 공개, Apache 2.0 | 3.76% | **0.70%** | **3.63%** |
+| Qwen3-ASR-1.7B | 공개, Apache 2.0 | **3.64%** | 1.17% | 4.18% |
+| Cohere Transcribe 2.0 nano (0.45B) | 공개, Apache 2.0 | 4.31% | 1.23% | 4.06% |
+| AWS Transcribe | 관리형 API | 4.34% | 1.06% | 4.09% |
+| Whisper large-v3-turbo | 공개, MIT | 4.43% | 1.25% | 4.30% |
+| NVIDIA Nemotron 3.5 ASR (0.6B) — 지금 GPU 엔진 | 공개 | 5.02% | 3.41% | 7.68% |
+| Whisper large-v3 | 공개, MIT | 10.23% | — | — |
+
+- **Zeroth에서는 Qwen3-ASR과 Cohere 2.0이 사실상 동률**이다(차이 0.12%p, 95% 구간 −0.29~+0.56).
+  Qwen3-ASR을 2026-12에 다시 돌려도 3.66%로 9월 값과 같았다.
+- **FLEURS에서는 Cohere 2.0이 다른 모든 엔진보다 낮다**(짝지은 부트스트랩 구간이 모두 0을 넘음).
+- Nemotron의 FLEURS 200개 7.68%는 모델 카드의 한국어 수치(FLEURS 전체, CER 7.12%)와 가깝다 —
+  설정 문제가 아니라 모델의 한국어 실력이다. 모델 카드가 보고하는 설정(ko-KR, 1.12초 청크)으로 쟀다.
+- 낭독 음성이다. 회의(자유 발화·영어 용어·끼어들기)에서의 순위는 따로 재야 안다.
 
 한국어는 CER(글자 오류율)로 잰다. 교착어라서 조사가 빠지면 WER은 50% 오류로 잡지만 CER은 3%고,
 띄어쓰기 정답이 여럿이라 WER이 요동친다. OpenAI도 Whisper large-v3 발표 때 한국어만 CER로
@@ -498,8 +507,9 @@ Transcribe만 쓰면 같은 단어를 `배드락`과 `베드락`으로 섞어 �
 명 더 찾았는데, 모두 발화 시간의 1~3%짜리였다. 진짜 짧게 말한 사람인지 한 화자가 쪼개진
 것인지는 정답 없이 가릴 수 없다.
 
-측정 스크립트: `scripts/stt-compare.py`(회의 녹음 비교), `scripts/stt-bench-cer.py`(공개셋 CER),
-`scripts/nemotron-eval.py` + `scripts/nemotron-score.py`(Nemotron ASR·화자 분리, GPU 서버에서 실행).
+측정 스크립트: `scripts/ko-asr-bench.py`(위 표: 두 공개셋, 엔진 전부 — Nemotron만
+`scripts/nemotron-eval.py fleurs`로 GPU 서버에서), `scripts/stt-compare.py`(회의 녹음 비교),
+`scripts/nemotron-eval.py` + `scripts/nemotron-score.py`(Nemotron 화자 분리, GPU 서버에서 실행).
 
 ---
 

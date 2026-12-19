@@ -508,7 +508,12 @@ keeping 1 parsed turns`가 남아 있었다.
 
 `scripts/nemotron-eval.py`를 서버의 NeMo 환경에서(`prep` → `asr` → `diar` → `multitalker`),
 `scripts/nemotron-score.py`를 로컬에서 돌린다. 공개셋 200문장 CER, 합성 대화 15개의 DER과
-cpCER, 실제 회의에서의 화자 일치도를 낸다 — README 측정 결과의 숫자가 전부 여기서 나왔다.
+cpCER, 실제 회의에서의 화자 일치도를 낸다.
+
+엔진끼리 한국어 CER을 견주는 표는 `scripts/ko-asr-bench.py`가 만든다(`prep` → `run 엔진 세트` →
+`score`). Nemotron만 서버에서 `nemotron-eval.py fleurs`로 돌리고 `fetch-nemotron`으로 가져온다.
+서버는 `uploads/`를 읽을 수 있지만 거기 올린 파일은 회의 처리가 시작되므로, 시험 음성은 서버가
+Hugging Face에서 직접 받는다.
 
 평가 작업도 운영 작업과 같은 `flock /opt/work/gpu.lock`으로 감싸야 한다. 그 사이 회의가
 올라오면 두 프로세스가 GPU 메모리를 두고 다투다 실패할 수 있다.
@@ -524,8 +529,9 @@ QWEN_SERVER_TAG= npm run deploy
 ```
 
 이 경우 Transcribe 전사문만으로 노트를 만들고, 화자 구분도 Transcribe(최대 10명) 것을 쓴다.
-보정 효과(영어 용어 복원, 표기 통일)는 없어지지만 파이프라인은 완전히 동작하고, 공개셋 CER
-기준으로 Transcribe는 4.34%로 2위다.
+보정 효과(영어 용어 복원, 표기 통일)는 없어지지만 파이프라인은 완전히 동작한다. 공개셋 CER로
+Transcribe는 지금 GPU 엔진(Nemotron 3.5 ASR)보다 정확하다(Zeroth 4.34% 대 5.02%, FLEURS 1.06% 대
+3.41% — README 「측정 결과」).
 
 ---
 

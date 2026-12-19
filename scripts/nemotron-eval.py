@@ -18,6 +18,8 @@ that serves production, so nothing here can break the running pipeline.
     diar         Nemotron 3 Diarization on the conversations (offline configuration)
     multitalker  both together, as NVIDIA pairs them: speaker-attributed transcripts
     meeting ID KEY  diarization and ASR on a real meeting's audio from S3
+    fleurs       Nemotron 3.5 ASR on FLEURS ko_kr test, the first 200 rows of test.tsv
+                 (the clips scripts/ko-asr-bench.py scores), same configuration as asr
 
 Results land in /opt/bench/out and are uploaded to
 s3://$DATA_BUCKET/qwen-transcripts/bench/ for scoring with scripts/nemotron-score.py.
@@ -53,6 +55,7 @@ PARQUET_URL = (
     "resolve/main/data/test-00000-of-00001.parquet"
 )
 N_CLIPS = 200
+FLEURS_URL = "https://huggingface.co/datasets/google/fleurs/resolve/main/data/ko_kr"
 BUCKET = os.environ.get("DATA_BUCKET", "")
 
 
@@ -168,14 +171,14 @@ def upload(path: Path, key: str) -> None:
                    stdout=subprocess.DEVNULL)
 
 
-def asr() -> None:
-    out = OUT / "asr"
+def asr(manifest: Path = ROOT / "zeroth/manifest.json", out: Path = OUT / "asr",
+        dest: Path = OUT / "bench-nemotron-3.5-asr.json", extra: dict | None = None) -> None:
     started = time.monotonic()
     subprocess.run([
         PY, str(NEMO / "examples/asr/asr_cache_aware_streaming/"
                        "speech_to_text_cache_aware_streaming_infer.py"),
         f"pretrained_name={ASR_MODEL}",
-        f"dataset_manifest={ROOT / 'zeroth/manifest.json'}",
+        f"dataset_manifest={manifest}",
         "batch_size=32",
         "target_lang=ko-KR",
         "att_context_size=[56,13]",
@@ -186,10 +189,37 @@ def asr() -> None:
     (result,) = out.glob("streaming_out_*.json")
     hyps = [json.loads(line)["pred_text"] for line in result.read_text().splitlines()]
     assert len(hyps) == N_CLIPS, len(hyps)
-    dest = OUT / "bench-nemotron-3.5-asr.json"
-    dest.write_text(json.dumps({"hyps": hyps, "seconds": round(secs)}, ensure_ascii=False))
+    dest.write_text(json.dumps({"hyps": hyps, "seconds": round(secs), **(extra or {})}, ensure_ascii=False))
     upload(dest, dest.name)
     print(f"{len(hyps)} hypotheses in {secs:.0f}s")
+
+
+def fleurs() -> None:
+    """FLEURS ko_kr test, first N_CLIPS rows of test.tsv, in that order — the clips
+    ko-asr-bench.py scores. The file names go into the output so the scorer can check
+    both sides used the same clips."""
+    import tarfile
+
+    src = ROOT / "fleurs"
+    src.mkdir(parents=True, exist_ok=True)
+    for name in ("test.tsv", "audio/test.tar.gz"):
+        dest = src / Path(name).name
+        if not dest.exists():
+            subprocess.run(["curl", "-sL", "-o", str(dest), f"{FLEURS_URL}/{name}"], check=True)
+    rows = [line.split("\t") for line in (src / "test.tsv").read_text(encoding="utf-8").splitlines()[:N_CLIPS]]
+    files = [r[1] for r in rows]
+    wanted = set(files)
+    with tarfile.open(src / "test.tar.gz") as tar:
+        for m in tar:
+            if Path(m.name).name in wanted:
+                (src / Path(m.name).name).write_bytes(tar.extractfile(m).read())
+    manifest = src / "manifest.json"
+    with open(manifest, "w", encoding="utf-8") as f:
+        for name, r in zip(files, rows):
+            x, sr = sf.read(src / name)
+            f.write(json.dumps({"audio_filepath": str(src / name), "duration": len(x) / sr, "text": r[2]},
+                               ensure_ascii=False) + "\n")
+    asr(manifest, OUT / "asr-fleurs", OUT / "bench-nemotron-3.5-asr-fleurs.json", {"files": files})
 
 
 def load_diarizer():
@@ -319,6 +349,8 @@ if __name__ == "__main__":
         diar()
     elif cmd == "multitalker":
         multitalker(ROOT / "diar/manifest.json", OUT / "multitalker-mixes.json")
+    elif cmd == "fleurs":
+        fleurs()
     elif cmd == "meeting":
         meeting(sys.argv[2], sys.argv[3])
     else:
