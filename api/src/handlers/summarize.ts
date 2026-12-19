@@ -3,7 +3,9 @@ import { InvokeCommand, LambdaClient } from '@aws-sdk/client-lambda';
 import { startIndexing } from '../lib/search-client';
 import { getMeeting, updateMeeting } from '../lib/ddb';
 import { formatOffset, renderDialogue } from '../lib/diarize';
-import type { DialogueTurn } from '../lib/diarize';
+import type { DialogueTurn, TranscribeOutput } from '../lib/diarize';
+import { mergeWords, spansFromTurns, transcribeSpans, transcribeTurns } from '../lib/words';
+import type { WordsDoc } from '../lib/words';
 import {
   CHUNK_THRESHOLD_TOKENS,
   chunkDialogue,
@@ -13,13 +15,17 @@ import {
 } from '../lib/bedrock';
 import {
   buildChunkPrompt,
+  buildCohereReconcilePrompt,
   buildGpuReconcilePrompt,
+  buildSidesPrompt,
+  parseSides,
   buildNotePrompt,
   buildReconcilePrompt,
   buildReducePrompt,
   parseReconciled,
   splitTitle,
 } from '../lib/prompt';
+import type { Side, SideContext } from '../lib/prompt';
 import { getJson, getText, putJson, putText } from '../lib/s3io';
 
 const lambda = new LambdaClient({});
@@ -136,24 +142,25 @@ export const handler = async (event: SummarizeEvent): Promise<void> => {
     };
 
     /**
-     * The GPU engine's speaker-attributed turns, when the worker produced them.
+     * What the GPU worker produced, when it did: Cohere's timed words (the engine
+     * now), or Nemotron's speaker-attributed turns (before, and still selectable).
      *
      * Absent whenever the worker failed, was skipped, or has not finished — the GPU
      * engine improves the transcript but is not a dependency, so the note must still
      * be written from Transcribe alone.
      */
-    const gpuTurns = meeting.gpuTurnsKey && !workerFailed
-      ? await getJson<{ turns: DialogueTurn[] }>(meeting.gpuTurnsKey)
-          .then((r) => r.turns)
-          .catch((err) => {
-            console.warn(`GPU transcript unreadable, using Transcribe only: ${err.message}`);
-            return undefined;
-          })
+    const gpuDoc = meeting.gpuTurnsKey && !workerFailed
+      ? await getJson<Partial<WordsDoc> & { turns?: DialogueTurn[] }>(meeting.gpuTurnsKey).catch((err) => {
+          console.warn(`GPU transcript unreadable, using Transcribe only: ${err.message}`);
+          return undefined;
+        })
       : undefined;
+    const cohereWords = gpuDoc?.words;
+    const gpuTurns = gpuDoc?.turns;
 
     // Meetings processed before the switch to NVIDIA carry Qwen's plain text instead;
     // regenerating one of their notes still reconciles against it.
-    const qwenText = !gpuTurns?.length && meeting.qwenTextKey && !workerFailed
+    const qwenText = !gpuTurns?.length && !cohereWords?.length && meeting.qwenTextKey && !workerFailed
       ? await getText(meeting.qwenTextKey).catch((err) => {
           console.warn(`Qwen transcript unreadable, using Transcribe only: ${err.message}`);
           return undefined;
@@ -168,7 +175,37 @@ export const handler = async (event: SummarizeEvent): Promise<void> => {
     // NVIDIA labels beside Transcribe's turns.
     let speakers = transcribeLabels;
 
-    if (gpuTurns?.length) {
+    if (cohereWords?.length) {
+      // Cohere's words, each given the speaker Transcribe heard at that moment; then
+      // the model checks the words against Transcribe and reviews who said what.
+      const raw = meeting.rawTranscriptKey
+        ? await getJson<TranscribeOutput>(meeting.rawTranscriptKey).catch((err) => {
+            console.warn(`Transcribe raw output unreadable; speakers from its turns: ${err.message}`);
+            return undefined;
+          })
+        : undefined;
+      // Without the raw output, its turns still say who spoke from when.
+      const spans = raw ? transcribeSpans(raw) : spansFromTurns(turns);
+      const merged = mergeWords(cohereWords, spans);
+      const labels = [...new Set(merged.map((t) => t.speaker))];
+      speakers = labels;
+      console.log(
+        `Cohere words ${cohereWords.length} (collapsed ${gpuDoc?.collapsed ?? 0}, unaligned ${gpuDoc?.unaligned ?? 0}) → ` +
+          `${merged.length} turns, ${labels.length} speakers`,
+      );
+      // The reference at the same grain as the Cohere turns, when Transcribe's words are still there.
+      const reference = raw ? transcribeTurns(raw) : turns;
+      const reviewed = await reconcileInWindows(
+        merged,
+        (windows) => timeSlices(windows, reference, true),
+        (window, slice) => buildCohereReconcilePrompt(window, slice, { ...ctx, speakers: labels, speakerLabels: labels }),
+      );
+      // Only the cast the prompt named: a label the model made up goes to the speaker before it.
+      reconciledTurns = reviewed?.map((t, i, all) => ({
+        ...t,
+        speaker: labels.includes(t.speaker) ? t.speaker : (all.slice(0, i).reverse().find((p) => labels.includes(p.speaker))?.speaker ?? labels[0]!),
+      }));
+    } else if (gpuTurns?.length) {
       const labels = [...new Set(gpuTurns.map((t) => t.speaker))];
       speakers = labels;
       reconciledTurns = await reconcileInWindows(
@@ -189,11 +226,19 @@ export const handler = async (event: SummarizeEvent): Promise<void> => {
     }
 
     // The note reads the corrected text when there is one — cleaner input than either
-    // raw transcript, and no second reconciliation for the model to do.
-    const raw = await notePass(
-      reconciledTurns ? renderDialogue(reconciledTurns, { speakerMap: meeting.speakerMap }) : dialogue,
-      { ...ctx, speakers },
-    );
+    // raw transcript, and no second reconciliation for the model to do. Who sat on
+    // which side is decided alongside, from the same transcript; a choice the user
+    // made by hand is theirs and stays.
+    const finalTurns = reconciledTurns ?? turns;
+    const [raw, speakerSides] = await Promise.all([
+      notePass(
+        reconciledTurns ? renderDialogue(reconciledTurns, { speakerMap: meeting.speakerMap }) : dialogue,
+        { ...ctx, speakers },
+      ),
+      meeting.speakerSidesEdited
+        ? Promise.resolve(meeting.speakerSides)
+        : classifySides(finalTurns, meeting.speakerMap ?? {}, { ...ctx, teams: meeting.teams ?? (meeting.teamId ? [meeting.teamId] : []) }),
+    ]);
 
     const { title, body } = splitTitle(raw);
     const noteKey = `notes/${meetingId}/note.md`;
@@ -229,6 +274,7 @@ export const handler = async (event: SummarizeEvent): Promise<void> => {
       // the worker's exit status from its marker, or `timeout` set by the reaper.
       refineFailure: reconciledKey ? undefined : (refineFailure ?? meeting.refineFailure),
       speakers,
+      speakerSides,
       ...(workerFailed ? { gpuTurnsKey: undefined } : {}),
     });
 
@@ -356,16 +402,56 @@ export async function reconcileInWindows(
  * Transcribe has would then write it twice. Speakers are left out on purpose; see
  * `buildGpuReconcilePrompt`.
  */
-export function timeSlices(windows: DialogueTurn[][], reference: DialogueTurn[]): string[] {
+export function timeSlices(windows: DialogueTurn[][], reference: DialogueTurn[], withSpeakers = false): string[] {
   const starts = windows.map((w, i) => (i === 0 ? -Infinity : (w[0]?.startSec ?? 0)));
   return windows.map((_, i) => {
     const from = starts[i] ?? -Infinity;
     const to = starts[i + 1] ?? Infinity;
     return reference
       .filter((t) => t.startSec >= from && t.startSec < to)
-      .map((t) => `[${formatOffset(t.startSec)}] ${t.text}`)
+      .map((t) => `[${formatOffset(t.startSec)}] ${withSpeakers ? `${t.speaker}: ` : ''}${t.text}`)
       .join('\n');
   });
+}
+
+/**
+ * AWS side or customer side, per speaker — the transcript puts customers on the left
+ * and AWS on the right.
+ *
+ * The model reads the whole reviewed transcript; a failure leaves the sides unset,
+ * and the transcript falls back to its old layout rather than costing the note.
+ */
+export async function classifySides(
+  turns: DialogueTurn[],
+  names: Record<string, string>,
+  ctx: SideContext,
+): Promise<Record<string, Side> | undefined> {
+  const labels = [...new Set(turns.map((t) => t.speaker))];
+  if (!labels.length) return undefined;
+  const total = turns.reduce((n, t) => n + t.text.length, 0) || 1;
+  const speakers = labels.map((label) => ({
+    label,
+    name: names[label],
+    share: turns.filter((t) => t.speaker === label).reduce((n, t) => n + t.text.length, 0) / total,
+  }));
+  // The whole meeting, so a speaker's side is read in context — who asks, who answers,
+  // who says "저희" about what. A dozen sampled lines each decided differently from
+  // run to run. Past SIDES_MAX_CHARS (some three hours of talk), an even spread of it.
+  const SIDES_MAX_CHARS = 120_000;
+  const keep = total > SIDES_MAX_CHARS ? Math.ceil(total / SIDES_MAX_CHARS) : 1;
+  const transcript = turns
+    .filter((_, i) => i % keep === 0)
+    .map((t) => `[${formatOffset(t.startSec)}] ${t.speaker}: ${t.text}`)
+    .join('\n');
+  try {
+    const { text } = await converseDetailed(buildSidesPrompt(speakers, transcript, ctx), 16_000, { effort: 'medium' });
+    const sides = parseSides(text, labels);
+    console.log(`Sides: ${JSON.stringify(sides)}`);
+    return sides;
+  } catch (err) {
+    console.warn(`Could not decide speaker sides: ${(err as Error).message}`);
+    return undefined;
+  }
 }
 
 /**

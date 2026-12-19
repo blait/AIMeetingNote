@@ -11,16 +11,18 @@
 
 ## 1. 왜 GPU 서버가 필요한가
 
-정밀 전사 엔진은 NVIDIA **Nemotron 3.5 ASR**(음성 인식)과 **Nemotron 3 Diarization**(화자 분리)을
-NVIDIA 가이드대로 묶은 결합 파이프라인이다. 화자와 단어가 한 엔진에서 함께 나온다. NeMo로
-GPU에서 돌고, 실측으로 23분 회의는 작업 전체 2분 42초, 59분 회의는 결합 파이프라인만 346초
-걸렸다.
+정밀 전사 엔진은 **Cohere Transcribe 2.0**(2B, Apache 2.0)이다. 단어와 단어별 시각(시작·끝)을 내고,
+화자는 나누지 못한다. transformers로 GPU에서 돌고, 실측으로 7·21·42분 회의가 모델을 불러오는 시간까지
+33·29·39초 걸렸다(`gpu.lock` 대기는 빼고).
 
-Transcribe는 그대로 먼저 돈다. 모델(Opus 5.5)이 NVIDIA 전사문을 보정할 때 대조하는 근거이고, GPU
-단계가 실패하거나 꺼져 있을 때의 폴백이다.
+Transcribe는 그대로 먼저 돈다. 화자는 Transcribe가 나눈 것을 쓴다 — SummarizeFn이 Cohere 단어마다 그
+시각에 말하던 Transcribe 화자를 붙인다. 그다음 모델(Opus 5.5)이 Transcribe 전사문과 대조해 단어와 화자를
+고치고, 화자마다 고객 쪽·AWS 쪽을 판정한다. Transcribe는 GPU 단계가 실패하거나 꺼져 있을 때의 폴백이기도 하다.
 
-이전 엔진은 Qwen3-ASR-1.7B(vLLM)였다. 화자 구분을 못 해서 화자는 Transcribe에 맡겼다. 두
-엔진을 같은 한국어 데이터로 잰 결과는 README의 측정 결과에 있다.
+이전 엔진은 Qwen3-ASR-1.7B(vLLM, ~2026-10), 그다음 NVIDIA **Nemotron 3.5 ASR** + **Nemotron 3
+Diarization** 결합 파이프라인(~2026-12)이었다. Nemotron은 지금도 `/opt/nemo-speech`에 설치돼 있어
+`GPU_ENGINE=nemotron npm run deploy`로 되돌릴 수 있다. 엔진들을 같은 한국어 데이터와 우리 회의로 잰 결과는
+README의 측정 결과에 있다.
 
 ---
 
@@ -99,6 +101,9 @@ aws ec2 run-instances --region us-east-1 \
 늘릴 수 있다(`aws ec2 modify-volume` → `growpart` → `resize2fs`, 재부팅 없음).
 
 ### 서버 안에서 한 번만 설치
+
+지금 엔진인 Cohere는 아래 공통 준비(apt, uv, `/opt/work`) 뒤에 [7절 끝](#cohere-transcribe-20-지금-파이프라인-엔진)
+순서대로 설치한다. NeMo(Nemotron)는 `GPU_ENGINE=nemotron`으로 되돌릴 때만 필요하다 — 지금 서버에는 둘 다 있다.
 
 SSM으로 접속한다(SSH 키·인바운드 포트 불필요):
 
@@ -471,6 +476,18 @@ keeping 1 parsed turns`가 남아 있었다.
 | 모델 캐시가 6GB | `snapshot_download`가 저장소의 데모 영상까지 받음 | 런타임과 같은 `from_pretrained`로 받음(2.5GB) |
 | NVIDIA 화자 번호가 건너뜀(`speaker_0, 1, 3`) | 모델의 출력 채널 번호 그대로 | 첫 등장 순서로 `spk_0, spk_1, …` — 화자 이름 지정 UI가 쓰는 형식 |
 
+### Cohere로 교체하며 (2026-12)
+
+| 문제 | 원인 | 해결 |
+|---|---|---|
+| 긴 녹음의 35초 뒤가 사라짐 | 모델이 35초 넘는 음성을 다시 나눠 조각마다 한 줄씩 돌려주는데 첫 줄만 읽었다 | `audio_chunk_index` 순서로 전부 잇는다. 공개셋 문장은 25.8초 이하라 앞서 잰 CER은 영향 없음 |
+| 맞장구 "예."가 189번 | 디코더가 짧은 단어에서 반복에 빠짐 | 같은 단어 3번 넘게 이어지면 3번만 남김(`collapsed`로 기록) |
+| 긴 발언의 시각이 몇 분 앞당겨짐 | 화자가 안 바뀌면 한 줄로 이어져, 몇 분짜리 줄의 시각이 첫 단어 시각 하나뿐이었다 | 30초가 지나면 문장 끝에서, 60초면 무조건 줄을 나눈다 |
+| 보정 뒤 시각 기준이 사라짐 | 모델이 같은 화자의 줄을 합쳤다 | 프롬프트에 "A의 줄과 시각을 그대로, 합치지 말 것" |
+| 구간 경계에서 같은 말이 두 번 들어감 | 대조용 Transcribe 줄이 길어 구간 밖 내용이 끼어들었다 | Transcribe도 같은 규칙(단어 → 30·60초)으로 줄을 만들어 대조 |
+| 고객/AWS 판정이 돌릴 때마다 바뀜 | 12줄 표본, 낮은 effort | 전사문 전체(12만 자까지), effort `medium`. 두 번 돌려 같은 결과 |
+| 오래된 회의를 다시 만들 때 실패 | Transcribe 원본 JSON은 30일 뒤 지워진다(수명 주기 규칙) | 원본이 없으면 Transcribe 대화문의 발언 구간으로 화자를 붙인다 |
+
 ### 그 외
 
 | 문제 | 원인 | 해결 |
@@ -520,19 +537,26 @@ Hugging Face에서 직접 받는다.
 
 ---
 
-### Cohere Transcribe 2.0 (비교용 — 파이프라인은 쓰지 않는다)
+### Cohere Transcribe 2.0 (지금 파이프라인 엔진)
 
-`/opt/cohere`에 따로 설치했다. 운영 환경(`/opt/qwen`, `/opt/nemo-speech`)과 섞이지 않는다.
+`/opt/cohere`에 따로 설치했다. 이전 엔진 환경(`/opt/qwen`, `/opt/nemo-speech`)과 섞이지 않는다.
+RefineFn이 `/opt/cohere/bin/python /opt/cohere/run.py <audio.wav> <out.json>`을 `gpu.lock` 안에서 부른다.
+단어별 시각에는 `torchaudio`가 필요하다(정렬 기능이 쓴다).
 
 ```bash
 uv venv /opt/cohere --python 3.12
-uv pip install --python /opt/cohere/bin/python "transformers[torch,audio]>=5.27.0" soundfile
+uv pip install --python /opt/cohere/bin/python "transformers[torch,audio]>=5.27.0" soundfile torchaudio
 # gpu/cohere_run.py → /opt/cohere/run.py (nemotron_run.py와 같은 방법으로 보낸다)
 /opt/cohere/bin/python -c "from huggingface_hub import snapshot_download as s; s('CohereLabs/cohere-transcribe-2.0')"
 ```
 
-`/opt/qwen/run.py`와 같은 형태다(240초 단위, `run.py <audio.wav> <out.txt>`). 35초가 넘는 음성은
-모델이 다시 나눠 조각마다 한 줄씩 돌려주므로, 첫 줄만 읽으면 나머지를 잃는다 — 전부 순서대로 잇는다.
+녹음을 240초 단위로 잘라 넣는다. 출력 파일이 `.json`이면 단어와 시각
+(`{"engine","words":[{"text","startSec","endSec"}],"unaligned","collapsed"}`), `.txt`면 글만 쓴다(엔진
+비교용). 35초가 넘는 음성은 모델이 다시 나눠 조각마다 한 줄씩 돌려주므로, 첫 줄만 읽으면 나머지를
+잃는다 — 전부 순서대로 잇고, 단어 시각은 조각과 240초 단위의 시작만큼 밀어 녹음 기준으로 맞춘다.
+
+같은 단어가 3번 넘게 이어지면 3번만 남긴다. 우리 회의 한 건에서 맞장구 "예."를 189번 반복하는 환각이
+나왔기 때문이다. 지운 개수는 `collapsed`로 남고 SummarizeFn 로그에 찍힌다.
 
 우리 회의로 엔진을 견주는 건 `scripts/meeting-asr-compare.py`다(`server 회의ID…` → `fetch` →
 `clips-transcribe` → `judge` → `report`). 서버 단계는 작업마다 `gpu.lock`을 잡았다 놓아, 그사이
@@ -549,9 +573,9 @@ QWEN_SERVER_TAG= npm run deploy
 ```
 
 이 경우 Transcribe 전사문만으로 노트를 만들고, 화자 구분도 Transcribe(최대 10명) 것을 쓴다.
-보정 효과(영어 용어 복원, 표기 통일)는 없어지지만 파이프라인은 완전히 동작한다. 공개셋 CER로
-Transcribe는 지금 GPU 엔진(Nemotron 3.5 ASR)보다 정확하다(Zeroth 4.34% 대 5.02%, FLEURS 1.06% 대
-3.41% — README 「측정 결과」).
+보정 효과(영어 용어 복원, 표기 통일)는 없어지지만 파이프라인은 완전히 동작하고, 고객/AWS 판정도 그대로
+한다. 우리 회의 5건 비교에서 Transcribe는 Cohere 다음이었다(재구성 대비 CER 16.94% 대 8.85% — README
+「측정 결과」).
 
 ---
 

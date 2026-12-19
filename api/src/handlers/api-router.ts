@@ -780,6 +780,8 @@ async function turnsRoute(meeting: MeetingItem): Promise<Reply> {
   return json(200, {
     turns,
     speakerMap: meeting.speakerMap ?? {},
+    /** AWS or customer side per speaker: customers on the left, AWS on the right. */
+    speakerSides: meeting.speakerSides ?? {},
     /** Lets the UI say whether the text was corrected or is the raw engine output. */
     refined: Boolean(meeting.reconciledKey),
     /** Raw because the second engine failed, not because it was switched off. */
@@ -966,15 +968,36 @@ async function deleteRoute(meeting: MeetingItem): Promise<Reply> {
   return json(200, { message: 'Deleted', meetingId: meeting.meetingId });
 }
 
-/** Renames speakers and re-renders the dialogue with the new labels. */
+/**
+ * Names speakers, and puts them on AWS's side or the customer's, then re-renders the
+ * dialogue with the new names.
+ *
+ * Body: `{ names: {label: name}, sides?: {label: "aws" | "customer" | "unknown"} }`,
+ * or, as clients before sides sent it, the names map alone. Sides set here are
+ * kept when the note is regenerated.
+ */
 async function speakersRoute(meeting: MeetingItem, event: FunctionUrlEvent): Promise<Reply> {
-  const map = parseBody<Record<string, string>>(event);
+  const body = parseBody<Record<string, unknown>>(event);
+  const map = (typeof body.names === 'object' && body.names ? body.names : body) as Record<string, unknown>;
+  const known = new Set(meeting.speakers ?? []);
   const clean: Record<string, string> = {};
   for (const [label, name] of Object.entries(map)) {
     if (typeof name === 'string' && name.trim()) clean[label] = name.trim().slice(0, 60);
   }
+  let sides: MeetingItem['speakerSides'];
+  if (typeof body.sides === 'object' && body.sides) {
+    sides = {};
+    for (const [label, side] of Object.entries(body.sides as Record<string, unknown>)) {
+      if (!known.has(label)) continue;
+      if (side === 'aws' || side === 'customer' || side === 'unknown') sides[label] = side;
+      else return json(400, { message: `Invalid side for ${label}` });
+    }
+  }
 
-  await updateMeeting(meeting.meetingId, { speakerMap: clean });
+  await updateMeeting(meeting.meetingId, {
+    speakerMap: clean,
+    ...(sides ? { speakerSides: sides, speakerSidesEdited: true } : {}),
+  });
 
   if (meeting.dialogueKey && meeting.dialogueTextKey) {
     const { turns } = await getJson<{ turns: DialogueTurn[] }>(meeting.dialogueKey);
@@ -990,7 +1013,7 @@ async function speakersRoute(meeting: MeetingItem, event: FunctionUrlEvent): Pro
     );
   }
 
-  return json(200, { message: 'Speakers updated', speakerMap: clean });
+  return json(200, { message: 'Speakers updated', speakerMap: clean, ...(sides ? { speakerSides: sides } : {}) });
 }
 
 async function regenerateRoute(meeting: MeetingItem): Promise<Reply> {

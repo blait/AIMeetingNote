@@ -388,3 +388,182 @@ export function buildReducePrompt(summaries: string[], ctx: NoteContext): string
     buildNotePrompt(summaries.map((s, i) => `### 구간 ${i + 1}\n${s}`).join('\n\n'), ctx),
   ].join('\n');
 }
+
+/**
+ * Builds the prompt that finishes a Cohere transcript: wording checked against
+ * Transcribe, and speakers reviewed in context.
+ *
+ * A is Cohere's words grouped into turns, each word given the speaker Transcribe's
+ * diarization heard at that moment (lib/words.ts). Cohere was the most accurate
+ * engine on our own recordings, so its words are the base; but its speakers are
+ * borrowed by time, and at a change of speaker the two engines' clocks disagree by a
+ * word or two. So, unlike the Nemotron prompt, this one asks the model to review
+ * who said what — a question and its answer run together, a sentence cut between
+ * two people, a "네" on the wrong side — using only the labels already there.
+ *
+ * B is Transcribe's own turns, speakers included: the same diarization, grouped by
+ * Transcribe's own word timings, which is a second opinion at exactly the
+ * boundaries A may have wrong. Same numbering as A, so there is nothing to confuse.
+ */
+export function buildCohereReconcilePrompt(
+  cohereDialogue: string,
+  transcribeDialogue: string,
+  ctx: ReconcileContext,
+): string {
+  const labels = ctx.speakerLabels.join(', ');
+  const lines: string[] = [
+    '같은 회의 녹음을 두 개의 음성인식 엔진으로 전사했습니다.',
+    '두 전사문을 대조해, 단어와 화자가 모두 맞는 하나의 전사문을 만드세요.',
+    '',
+    '## 두 전사문의 성격',
+    '',
+    '**A. Cohere 전사문 (기준)** — 단어는 우리 회의 녹음에서 가장 정확했던 엔진의 것입니다.',
+    '  다만 Cohere는 화자를 나누지 못해서, 각 단어의 화자는 Transcribe의 화자 분리 결과를 **시각으로 맞춰** 붙였습니다.',
+    '  그래서 화자가 바뀌는 경계에서 한두 단어가 앞뒤 사람에게 잘못 붙을 수 있습니다.',
+    '',
+    '**B. Transcribe 전사문 (참고)** — 같은 구간을 다른 엔진으로 전사한 것입니다. 화자 라벨은 A와 같은 체계입니다.',
+    '  띄어쓰기가 뭉개지거나 영어 단어를 소리 나는 대로 적는 경향이 있습니다(예: Bedrock → "배드락").',
+    '',
+  ];
+  const meta: string[] = [];
+  if (ctx.title) meta.push(`- 사용자가 지정한 회의명: ${ctx.title}`);
+  const kst = toKst(ctx.startUtc);
+  if (kst) meta.push(`- 일시(KST): ${kst}`);
+  if (ctx.durationSec) meta.push(`- 길이: 약 ${Math.round(ctx.durationSec / 60)}분`);
+  if (ctx.attendees?.length) meta.push(`- 참석자: ${ctx.attendees.join(', ')}`);
+  meta.push(`- 화자 라벨: ${labels}`);
+  lines.push('## 회의 정보', ...meta, '');
+
+  lines.push(
+    '## 작업 1 — 단어',
+    '',
+    '- **말의 내용은 A를 기준으로** 하되, A의 단어가 뜻이 통하지 않거나 B와 다르면 **문맥상 맞는 쪽**을 고르세요.',
+    '- **B에만 있는 발언은 버리지 마세요.** A가 놓친 말입니다. B의 시각과 화자로 끼워 넣으세요.',
+    '- 영어 기술 용어는 **원문 표기로 복원**하세요 (예: "배드락" → `Bedrock`, "람다" → `Lambda`,',
+    '  "엠팔아이" → `M8i`). 같은 단어는 전체에서 한 가지로 통일하세요.',
+    '- 같은 단어가 3번 넘게 연속 반복되면(예: "예. 예. 예. 예. 예.…") 음성인식 오류이므로 한두 번으로 줄이세요.',
+    '- 읽기 힘든 간투사("어", "음", "그", "뭐")는 **뜻이 바뀌지 않는 범위에서만** 정리하세요.',
+    '- **없는 말을 만들지 마세요.** 양쪽 모두에 근거가 없는 문장은 쓰지 마세요.',
+    '',
+    '## 작업 2 — 화자',
+    '',
+    '화자 배정을 **문맥으로 한 번 더 검토**하세요. 고칠 것은 이런 경우입니다:',
+    '- 질문과 그 대답이 한 사람의 발언으로 붙어 있다 → 대답을 다른 화자로 나누세요.',
+    '- 한 문장이 중간에서 두 사람으로 갈라져 있다 → 그 문장을 말한 사람 하나로 합치세요.',
+    '- 짧은 맞장구("네", "맞아요", "아 그렇죠")가 남의 긴 발언 한가운데 붙어 있다 → 맞장구를 친 사람으로 떼어 내세요.',
+    '- 자기 질문에 자기가 답하거나, 자기 말에 자기가 동의하는 식으로 읽힌다 → 화자가 잘못 붙은 것입니다.',
+    `규칙: 화자 라벨은 **${labels}만** 쓰세요. 새 화자를 만들지 마세요. 확신이 없으면 A의 화자를 그대로 두세요.`,
+    'B의 화자는 경계 판단의 참고입니다 — A와 B가 경계에서 다르면 문맥에 맞는 쪽을 고르세요.',
+    '',
+    'B는 A와 같은 구간을 시각으로 잘라 붙인 것이라, B의 마지막 줄이 A의 마지막 줄보다 조금 뒤까지 이어질 수 있습니다.',
+    'A의 마지막 줄 뒤에 해당하는 B의 내용은 다음 구간에서 다루니 **넣지 마세요.**',
+    '',
+    '### 전사문 출력 형식 — 정확히 이 형식이어야 합니다',
+    '',
+    '```',
+    TRANSCRIPT_OPEN,
+    '[H:MM:SS] spk_0: 발언 내용',
+    '[H:MM:SS] spk_1: 발언 내용',
+    TRANSCRIPT_CLOSE,
+    '```',
+    '',
+    '- 한 줄에 한 발언. 줄 앞에 시각을 대괄호로, 그다음 화자 라벨과 콜론.',
+    '- **A의 줄과 시각을 그대로 유지하세요.** 같은 화자의 줄이 이어져도 합치지 마세요 — 화면이 알아서',
+    '  묶습니다. 줄을 합치면 뒤 줄의 시각이 사라져, 몇 분 뒤에 한 말이 앞 시각으로 표시됩니다.',
+    '- 새 줄은 화자를 나눌 때와 B에서 발언을 끼워 넣을 때만 만드세요. 나눈 줄의 시각은 원래 줄의 시각,',
+    '  끼워 넣은 줄은 B의 시각입니다.',
+    '',
+    '전사문만 출력하세요. 요약이나 노트는 쓰지 마세요 — 그것은 별도로 요청합니다.',
+    '',
+    '---',
+    '',
+    '## A. Cohere 전사문 (단어 기준, 화자는 시각으로 맞춤)',
+    '',
+    cohereDialogue,
+    '',
+    '## B. Transcribe 전사문 (참고)',
+    '',
+    transcribeDialogue,
+  );
+  return lines.join('\n');
+}
+
+/** Which side of the table a speaker sat on. */
+export type Side = 'aws' | 'customer' | 'unknown';
+export const SIDES: readonly Side[] = ['aws', 'customer', 'unknown'];
+
+export interface SideContext extends NoteContext {
+  /** Teams the meeting is shared with — usually named after the customer. */
+  teams?: string[];
+}
+
+/**
+ * Builds the prompt that decides, per speaker, AWS side or customer side — which
+ * puts customers on the left of the transcript and AWS on the right.
+ *
+ * The model reads the whole transcript: a side shows in who asks and who answers and
+ * in what "저희" refers to ("저희 쪽에서 승인을…" against "저희 게임 서버가…"), and that
+ * needs the conversation, not a sample — a dozen lines per speaker decided the same
+ * speaker differently from one run to the next.
+ */
+export function buildSidesPrompt(
+  speakers: Array<{ label: string; name?: string; share: number }>,
+  transcript: string,
+  ctx: SideContext,
+): string {
+  const meta: string[] = [];
+  if (ctx.title) meta.push(`- 회의명: ${ctx.title}`);
+  if (ctx.attendees?.length) meta.push(`- 참석자: ${ctx.attendees.join(', ')}`);
+  if (ctx.teams?.length) meta.push(`- 이 회의를 공유한 팀: ${ctx.teams.join(', ')} (보통 고객사 이름입니다)`);
+  const cast = speakers.map((s) => `- ${s.label}${s.name ? ` (${s.name})` : ''}: 발언 비중 ${Math.round(s.share * 100)}%`);
+  return [
+    '회의 전사문의 화자마다, AWS 쪽 사람인지 고객 쪽 사람인지 판정하세요.',
+    '',
+    '이 앱은 AWS 어카운트 팀(SA, AM, TAM 등)이 고객 회의를 녹음하는 데 씁니다. 그래서 대부분 AWS와 고객사가',
+    '함께한 회의지만, AWS 내부 회의(모두 AWS)나 고객사 내부 회의일 수도 있습니다.',
+    '',
+    '## 판정 근거',
+    '- **AWS 쪽**: AWS 서비스·정책·로드맵을 설명하거나 제안한다, AWS를 "저희"라고 부른다, 내부 승인·에스컬레이션·',
+    '  크레딧·용량 확보를 맡는다, 서비스팀이나 본사에 확인해 주겠다고 한다, 고객사를 "고객"·"그쪽"·"니네"라고 부른다.',
+    '- **고객 쪽**: 자기 회사의 서비스·게임·인프라를 "저희"라고 부른다, AWS에 요청하거나 묻는다, 자기 일정·비용·',
+    '  장애를 이야기한다.',
+    '- AWS 사람끼리 고객 계정을 두고 이야기하는 회의(인수인계, 준비 회의)라면 모두 AWS 쪽입니다 — 고객 이야기를',
+    '  한다고 고객 쪽이 아닙니다.',
+    '- MSP·파트너사 사람은 **고객 쪽**으로 보세요.',
+    '- 화자 분리가 틀려 한 라벨에 두 사람이 섞였을 수 있습니다. 그럴 때는 그 라벨이 대부분 누구인지로 판정하세요.',
+    '- 근거가 약하면 **unknown**으로 두세요. 추측으로 채우지 마세요.',
+    '',
+    '## 회의 정보',
+    ...meta,
+    '',
+    '## 화자',
+    ...cast,
+    '',
+    '## 답',
+    'JSON 하나만 답하세요. 화자마다 side는 "aws", "customer", "unknown" 중 하나:',
+    '{"spk_0": {"side": "aws", "why": "한 줄 근거"}, "spk_1": {"side": "customer", "why": "..."}}',
+    '',
+    '---',
+    '',
+    '## 전사문',
+    '',
+    transcript,
+  ].join('\n');
+}
+
+/** The sides out of the model's reply; speakers it did not answer for, or answered oddly, are unknown. */
+export function parseSides(raw: string, labels: string[]): Record<string, Side> {
+  let parsed: Record<string, { side?: string } | string> = {};
+  try {
+    parsed = JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1));
+  } catch {
+    parsed = {};
+  }
+  const out: Record<string, Side> = {};
+  for (const label of labels) {
+    const v = parsed[label];
+    const side = typeof v === 'string' ? v : v?.side;
+    out[label] = SIDES.includes(side as Side) ? (side as Side) : 'unknown';
+  }
+  return out;
+}

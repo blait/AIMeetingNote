@@ -403,6 +403,8 @@ export class MeetingSttStack extends cdk.Stack {
         // cache, which is exactly the state CloudFormation should not be recycling.
         // Setting this empty disables the second engine.
         QWEN_SERVER_TAG: process.env.QWEN_SERVER_TAG ?? 'meeting-stt-qwen-server',
+        // The GPU engine: `cohere` (words; speakers from Transcribe) or `nemotron`.
+        GPU_ENGINE: process.env.GPU_ENGINE ?? 'cohere',
       },
     });
 
@@ -813,6 +815,8 @@ export class MeetingSttStack extends cdk.Stack {
     refineFn.grantInvoke(transcribeCompleteFn);
     // Summarize reads the worker's output; the API serves it back as the transcript.
     dataBucket.grantRead(summarizeFn, 'qwen-transcripts/*');
+    // Transcribe's diarization segments, which give each of Cohere's words its speaker.
+    dataBucket.grantRead(summarizeFn, 'raw-transcripts/*');
     // The reconciled transcript is written by summarize and read by the API.
     dataBucket.grantWrite(summarizeFn, 'transcripts/*');
 

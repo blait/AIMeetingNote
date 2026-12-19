@@ -162,10 +162,15 @@ export interface Turn {
   text: string;
 }
 
+/** Which side of the table a speaker sat on: customers left, AWS right. */
+export type Side = 'aws' | 'customer' | 'unknown';
+
 export interface TurnsResponse {
   turns: Turn[];
   /** Speaker label → the name a user gave it. */
   speakerMap: Record<string, string>;
+  /** Speaker label → AWS or customer side; empty for meetings from before sides. */
+  speakerSides?: Record<string, Side>;
   /**
    * True when a model reconciled two engines' transcripts to produce this text,
    * false when it is one engine's raw output. Shown to the reader, because a
@@ -208,6 +213,7 @@ export interface MeetingSummary {
   notes?: string;
   speakers?: string[];
   speakerMap?: Record<string, string>;
+  speakerSides?: Record<string, Side>;
   notePreview?: string;
   /** Set when a human edited the note; regeneration warns before discarding it. */
   noteEditedAt?: string;
@@ -365,10 +371,10 @@ export const api = {
     await request(`/meetings/${encodeURIComponent(meetingId)}`, { method: 'DELETE' });
   },
 
-  async renameSpeakers(meetingId: string, map: Record<string, string>): Promise<void> {
+  async renameSpeakers(meetingId: string, names: Record<string, string>, sides?: Record<string, Side>): Promise<void> {
     await request(`/meetings/${encodeURIComponent(meetingId)}/speakers`, {
       method: 'POST',
-      body: map,
+      body: { names, ...(sides ? { sides } : {}) },
     });
   },
 

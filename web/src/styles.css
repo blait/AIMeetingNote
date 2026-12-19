@@ -891,6 +891,7 @@ h3 { font-size: 13px; margin: 0; text-transform: uppercase; letter-spacing: 0.05
   background: var(--surface-2);
   border-radius: var(--radius-sm);
 }
+.chat-sides { color: var(--text-dim); }
 .chat-row { display: flex; gap: 8px; align-items: flex-start; }
 /* The most talkative speaker sits on the right, messenger-style. */
 .chat-row.mine { flex-direction: row-reverse; }
@@ -1422,3 +1423,4 @@ button.danger { color: #ff6b6b; }
 .signin-check input[type='checkbox'] { accent-color: var(--btn-edge); width: 16px; height: 16px; }
 .signin-checks { display: flex; flex-wrap: wrap; gap: 6px 18px; }
 .signin-hint.keep { margin: -6px 0 0; color: var(--muted); }
+.speaker-rows select { flex: none; width: auto; }

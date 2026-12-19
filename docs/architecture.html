@@ -120,9 +120,9 @@ box('ebTr', X[3], 516, W, 74, 'EventBridge', ['Transcribe Job', 'State Change'],
 box('tcomplete', X[4], 516, W, 74, 'TranscribeCompleteFn', ['화자별 대화문 생성'], { color: '#e8730c' });
 box('refine', X[5], 516, W, 74, 'RefineFn', ['GPU 서버에 작업 전달', '꺼져 있으면 바로 노트로'], { color: '#e8730c' });
 box('ssmrun', X[6], 516, W, 74, 'SSM Run Command', ['인바운드 포트 없음'], { color: '#7d8998' });
-box('gpu', X[6], 680, W, 104, 'GPU 서버 · EC2', ['g5.xlarge · NVIDIA A10G', 'Nemotron ASR + 화자 분리', '결과를 S3에 씀', '스택 밖 · 태그로 찾음'], { color: '#e8730c' });
+box('gpu', X[6], 680, W, 104, 'GPU 서버 · EC2', ['g5.xlarge · NVIDIA A10G', 'Cohere Transcribe 2.0', '단어·단어별 시각을 S3에', '스택 밖 · 태그로 찾음'], { color: '#e8730c' });
 box('ebGpu', X[5], 680, W, 96, 'EventBridge', ['S3 Object Created', 'qwen-transcripts/*', '(결과 또는 실패 표식)'], { color: '#e7157b' });
-box('summarize', X[4], 680, W, 96, 'SummarizeFn', ['두 전사문 대조·보정', '노트·제목 작성 → DONE', 'Bedrock Opus 5.5'], { color: '#e8730c' });
+box('summarize', X[4], 680, W, 96, 'SummarizeFn', ['Cohere 단어 + Transcribe 화자', 'Opus 5.5 보정 · 고객/AWS', '노트·제목 작성 → DONE'], { color: '#e8730c' });
 box('reaper', X[0], 680, W, 96, 'ReaperFn', ['EventBridge 10분 주기', '멈춘 회의 재시도', '(이벤트는 best-effort)'], { color: '#e8730c' });
 
 edge([P('s3', 'r', 0.5), [1066, P('s3','r',0.5)[1]], [1066, 496], [370, 496], P('ebUp', 't')], 'pipe', 'uploads/ 에 오디오 도착', { lx: 700, ly: 490 });

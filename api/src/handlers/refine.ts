@@ -1,12 +1,14 @@
 /**
- * Sends a meeting to the GPU server for speaker-attributed transcription by NVIDIA
- * Nemotron 3.5 ASR paired with Nemotron 3 Diarization.
+ * Sends a meeting to the GPU server for its words: Cohere Transcribe 2.0, with a time
+ * on every word.
  *
- * The GPU engine supplies the transcript's words, speakers and times; Transcribe,
- * which has already run, becomes the cross-check the corrector compares against and
- * the fallback when this step produces nothing. It replaced Qwen3-ASR, which gave
- * words only and left the speakers to Transcribe. Both engines' measurements on the
- * same Korean data are in the README.
+ * Cohere was the most accurate of four engines on our own recordings and on both
+ * public Korean sets (README 「측정 결과」), but it does no speaker diarization, so the
+ * summarizer gives each word the speaker Transcribe — which has already run — heard
+ * at that moment, then has the model review the speakers in context. Transcribe is
+ * also the cross-check for the words and the fallback when this step produces
+ * nothing. `GPU_ENGINE=nemotron` brings back the previous engine (Nemotron 3.5 ASR
+ * with Nemotron 3 Diarization, speakers from the GPU), which is still installed.
  *
  * Why a long-lived instance rather than one per meeting: the first version launched a
  * fresh instance each time and installed vLLM, pulled the 4.5 GB model, and compiled
@@ -34,6 +36,27 @@ const DATA_BUCKET = process.env.DATA_BUCKET!;
 const SUMMARIZE_FN = process.env.SUMMARIZE_FUNCTION_NAME!;
 /** Tag that identifies the GPU server. Empty disables the second engine entirely. */
 const SERVER_TAG = process.env.QWEN_SERVER_TAG ?? 'meeting-stt-qwen-server';
+/** Which engine the server runs: `cohere` (words only) or `nemotron` (words and speakers). */
+const ENGINE = process.env.GPU_ENGINE === 'nemotron' ? 'nemotron' : 'cohere';
+
+/**
+ * Per engine: the command that turns $D/audio.wav into $D/out.json, and a pattern
+ * the result must contain to count — an empty one would read as "the meeting was
+ * silent" rather than "the run failed", and the note would be written from it.
+ */
+const ENGINES = {
+  // gpu/cohere_run.py, installed as /opt/cohere/run.py in its own venv. Offline: the
+  // weights are cached at install time, so a Hugging Face outage cannot fail a meeting.
+  cohere: {
+    run: 'HF_HOME=/root/.cache/huggingface HF_HUB_OFFLINE=1 /opt/cohere/bin/python /opt/cohere/run.py $D/audio.wav $D/out.json',
+    proof: '"startSec"',
+  },
+  // gpu/nemotron_run.py, installed as /opt/nemotron/run.py in its own NeMo venv.
+  nemotron: {
+    run: '/opt/nemo-speech/.venv/bin/python /opt/nemotron/run.py $D/audio.wav $D/out.json',
+    proof: '"speaker"',
+  },
+} as const;
 
 interface RefineEvent {
   meetingId: string;
@@ -111,11 +134,9 @@ function command(
     // avoids it, but belt and braces: any future command that reads stdin would hit
     // the same trap.
     'ffmpeg -nostdin -v error -y -i $D/audio -ar 16000 -ac 1 -c:a pcm_s16le $D/audio.wav || exit 12',
-    // gpu/nemotron_run.py, installed as /opt/nemotron/run.py in its own NeMo venv.
-    '/opt/nemo-speech/.venv/bin/python /opt/nemotron/run.py $D/audio.wav $D/out.json || exit 13',
-    // Only upload a result with turns in it: an empty one would read as "the meeting
-    // was silent" rather than "the run failed", and the note would be written from it.
-    'if grep -q \'"speaker"\' $D/out.json 2>/dev/null; then',
+    `${ENGINES[ENGINE].run} || exit 13`,
+    // Only upload a result with something in it (see ENGINES).
+    `if grep -q '${ENGINES[ENGINE].proof}' $D/out.json 2>/dev/null; then`,
     `  aws s3 cp --no-progress $D/out.json "s3://${DATA_BUCKET}/${outKey}" || exit 14`,
     '  echo "uploaded $(wc -c < $D/out.json) bytes"',
     'else',
@@ -193,7 +214,7 @@ export const handler = async (event: RefineEvent): Promise<void> => {
         Parameters: {
           commands: [command(meetingId, meeting.audioKey, outKey, logKey, failKey)],
         },
-        Comment: `nemotron transcribe ${meetingId}`.slice(0, 100),
+        Comment: `${ENGINE} transcribe ${meetingId}`.slice(0, 100),
       }),
     );
     console.log(

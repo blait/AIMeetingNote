@@ -2,7 +2,7 @@
 import { lazy, memo, Suspense, useEffect, useState } from 'react';
 import { NoteSkeleton, TranscriptSkeleton } from './Skeleton';
 import { api, ApiError } from '../api';
-import type { MeetingSummary, Session, TurnsResponse } from '../api';
+import type { MeetingSummary, Session, Side, TurnsResponse } from '../api';
 import { formatDuration, fromLocalInputValue, kstDateTime, toLocalInputValue } from '../time';
 import { StatusBadge } from './StatusBadge';
 import { Markdown } from './Markdown';
@@ -79,6 +79,7 @@ export const MeetingPanel = memo(function MeetingPanel({
   const [savingNote, setSavingNote] = useState(false);
 
   const [speakerDraft, setSpeakerDraft] = useState<Record<string, string>>({});
+  const [sideDraft, setSideDraft] = useState<Record<string, Side>>({});
   const [titleDraft, setTitleDraft] = useState('');
   const [startDraft, setStartDraft] = useState('');
   const [attendeesDraft, setAttendeesDraft] = useState('');
@@ -117,6 +118,7 @@ export const MeetingPanel = memo(function MeetingPanel({
     meeting.startUtc,
     (meeting.attendees ?? []).join(','),
     JSON.stringify(meeting.speakerMap ?? {}),
+    JSON.stringify(meeting.speakerSides ?? {}),
     (meeting.teams ?? [meeting.teamId ?? '']).join(','),
   ].join('|');
 
@@ -129,6 +131,7 @@ export const MeetingPanel = memo(function MeetingPanel({
     setPickingScope(false);
     setRenamingTitle(false);
     setSpeakerDraft(meeting.speakerMap ?? {});
+    setSideDraft(meeting.speakerSides ?? {});
     setTitleDraft(meeting.title ?? '');
     setStartDraft(toLocalInputValue(meeting.startUtc));
     setAttendeesDraft((meeting.attendees ?? []).join(', '));
@@ -447,6 +450,16 @@ export const MeetingPanel = memo(function MeetingPanel({
                     setSpeakerDraft((prev) => ({ ...prev, [label]: e.target.value }))
                   }
                 />
+                {/* Customers on the left of the transcript, AWS on the right. */}
+                <select
+                  aria-label={`${label} 소속`}
+                  value={sideDraft[label] ?? 'unknown'}
+                  onChange={(e) => setSideDraft((prev) => ({ ...prev, [label]: e.target.value as Side }))}
+                >
+                  <option value="customer">고객</option>
+                  <option value="aws">AWS</option>
+                  <option value="unknown">모름</option>
+                </select>
               </label>
             ))}
             {/* Attendees double as suggestions, which is the point of collecting them. */}
@@ -459,7 +472,10 @@ export const MeetingPanel = memo(function MeetingPanel({
               disabled={busy}
               onClick={() =>
                 void run(async () => {
-                  await api.renameSpeakers(meeting.meetingId, speakerDraft);
+                  // Sides go only when someone changed one: an untouched draft must not
+                  // pin the model's guess as if a person had chosen it.
+                  const sidesChanged = JSON.stringify(sideDraft) !== JSON.stringify(meeting.speakerSides ?? {});
+                  await api.renameSpeakers(meeting.meetingId, speakerDraft, sidesChanged ? sideDraft : undefined);
                   setTurns(undefined); // refetch with the new labels
                 })
               }
@@ -612,6 +628,7 @@ export const MeetingPanel = memo(function MeetingPanel({
           <ChatTranscript
             turns={turns.turns}
             speakerMap={turns.speakerMap}
+            speakerSides={turns.speakerSides}
             refined={turns.refined}
             refineFailed={turns.refineFailed}
           />

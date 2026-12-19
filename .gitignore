@@ -21,7 +21,7 @@ output/
 .venv-stt/
 __pycache__/
 web/test/.*-test.cjs
-api/test/.*-test.cjs
+api/test/.*.cjs
 # CDK's lookup cache holds the account id; it is rebuilt on the next synth
 cdk.context.json
 

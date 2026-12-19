@@ -137,6 +137,13 @@ export interface MeetingItem {
   noteEditedAt?: string;
   speakers?: string[];
   speakerMap?: Record<string, string>;
+  /**
+   * AWS side or customer side, per speaker label: the transcript puts customers on
+   * the left and AWS on the right. Decided by the model with the note, unless
+   * `speakerSidesEdited` — then a person chose, and a regenerated note keeps it.
+   */
+  speakerSides?: Record<string, 'aws' | 'customer' | 'unknown'>;
+  speakerSidesEdited?: boolean;
   jobName?: string;
   attempt?: number;
   failureReason?: string;

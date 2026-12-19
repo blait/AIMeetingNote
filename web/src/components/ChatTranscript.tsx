@@ -5,14 +5,13 @@
  * "**spk_0** `0:02:50`" followed by a wall of prose — the previous rendering made it
  * hard to see at a glance who was speaking and when the turn changed.
  *
- * Layout follows the familiar messenger convention: the meeting's own speaker sits
- * on the right, everyone else on the left. "Own" is whoever spoke the most, since
- * the recording carries no identity — the person recording is usually the one
- * talking most in these meetings, and either way the point is a stable visual anchor
- * rather than a claim about who it is.
+ * Customers sit on the left and AWS on the right, by the side the summarizer
+ * decided for each speaker (or a person set in 「화자 이름 지정」); a speaker of
+ * unknown side sits with the customers. Meetings from before sides keep the earlier
+ * messenger layout: whoever spoke the most on the right, everyone else on the left.
  */
 import { useMemo } from 'react';
-import type { Turn } from '../api';
+import type { Side, Turn } from '../api';
 // Reused rather than duplicated: the recording timer already renders an offset in
 // seconds as `M:SS` / `H:MM:SS`, which is exactly the timestamp a turn needs.
 import { formatElapsed } from '../time';
@@ -21,6 +20,8 @@ interface Props {
   turns: Turn[];
   /** Speaker label → the name a user gave it, so bubbles show real names. */
   speakerMap: Record<string, string>;
+  /** Speaker label → AWS or customer side; empty or absent for older meetings. */
+  speakerSides?: Record<string, Side>;
   /** Whether the text was reconciled from two engines or is one engine's raw output. */
   refined: boolean;
   /** Raw because the GPU engine failed — said out loud so a broken server gets noticed. */
@@ -64,7 +65,8 @@ function groupTurns(turns: Turn[]): Array<{ speaker: string; startSec: number; t
   return groups;
 }
 
-export function ChatTranscript({ turns, speakerMap, refined, refineFailed }: Props) {
+export function ChatTranscript({ turns, speakerMap, speakerSides, refined, refineFailed }: Props) {
+  const bySide = Object.keys(speakerSides ?? {}).length > 0;
   const { groups, colours, primary } = useMemo(() => {
     const grouped = groupTurns(turns);
 
@@ -94,10 +96,11 @@ export function ChatTranscript({ turns, speakerMap, refined, refineFailed }: Pro
           : refineFailed
             ? '정밀 전사(GPU 서버)가 실패해 음성인식 원문을 표시합니다. 오타가 있을 수 있습니다.'
             : '음성인식 원문입니다. 보정 전이라 오타가 있을 수 있습니다.'}
+        {bySide && <span className="chat-sides"> 왼쪽 고객 · 오른쪽 AWS</span>}
       </div>
 
       {groups.map((g, i) => {
-        const mine = g.speaker === primary;
+        const mine = bySide ? speakerSides?.[g.speaker] === 'aws' : g.speaker === primary;
         const name = speakerMap[g.speaker] ?? g.speaker;
         return (
           <div key={`${g.speaker}-${g.startSec}-${i}`} className={`chat-row ${mine ? 'mine' : ''}`}>
@@ -122,7 +125,8 @@ export function ChatTranscript({ turns, speakerMap, refined, refineFailed }: Pro
                   key={n}
                   className="chat-bubble"
                   style={
-                    mine
+                    // With sides, AWS can be several people on the right: each keeps a colour.
+                    mine && !bySide
                       ? undefined
                       : { borderColor: `hsl(${colours.get(g.speaker)} 34% 30%)` }
                   }

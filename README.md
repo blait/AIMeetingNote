@@ -14,9 +14,11 @@
    서명 없이는 직접 호출할 수 없다. 로그인은 Cognito, 팀은 Cognito 그룹이고 매 요청 다시 확인한다.
    회의 메타는 DynamoDB, 오디오·전사문·노트는 S3에 있다. 오디오는 브라우저가 S3로 직접 올린다.
 2. **녹음 처리 파이프라인** — S3에 오디오가 도착하면 EventBridge로 단계가 이어진다. Amazon
-   Transcribe가 먼저 전사하고, GPU 서버(EC2 g5.xlarge, NVIDIA Nemotron)가 SSM 명령으로 정밀 전사·화자
-   분리를 한다. SummarizeFn이 두 전사문을 Claude Opus 5.5(Bedrock)로 대조·보정하고 노트를 쓴다. GPU가
-   꺼져 있으면 Transcribe만으로 노트를 만들고, ReaperFn이 10분마다 멈춘 회의를 다시 시작한다.
+   Transcribe가 먼저 전사하며 화자를 나누고, GPU 서버(EC2 g5.xlarge, Cohere Transcribe 2.0)가 SSM 명령으로
+   단어와 단어별 시각을 다시 받아 적는다. SummarizeFn이 Cohere의 단어에 Transcribe의 화자를 시각으로
+   붙이고, Claude Opus 5.5(Bedrock)가 두 전사문을 대조해 단어와 화자를 문맥에 맞게 고친 뒤 화자마다
+   고객 쪽인지 AWS 쪽인지 판정하고 노트를 쓴다. GPU가 꺼져 있으면 Transcribe만으로 노트를 만들고,
+   ReaperFn이 10분마다 멈춘 회의를 다시 시작한다.
 3. **지식·검색·할 일** — 노트가 끝나면 비동기로 세 가지가 돈다. TaskExtractFn이 할 일(담당·기한·고객사)을
    뽑아 DynamoDB의 그 회의 파티션에 넣는다. ExtractGraphFn이 대상·관계·근거를
    뽑아 Neptune(RDF)에 넣고(나갈 길 없는 VPC 안, GraphFn만 접근), SearchIndexFn이 제목·노트·전사문을
@@ -27,9 +29,10 @@
 자세한 구성(함수별 사양, 비용, 설계 이유)은 아래 [아키텍처](#아키텍처-1)와 [인프라 구성](#인프라-구성),
 측정 기록은 [docs/INFRASTRUCTURE.md](docs/INFRASTRUCTURE.md).
 
-두 개의 음성인식 엔진을 함께 돌리는 것이 이 프로젝트의 핵심이다 — NVIDIA Nemotron(음성 인식 +
-화자 분리)이 화자별 전사문을 만들고, Claude Opus 5.5가 그것을 Amazon Transcribe의 전사문과 대조해
-보정한 전사문과 노트를 만든다. GPU 서버가 꺼져 있거나 실패하면 Transcribe만으로 노트를 만든다.
+두 개의 음성인식 엔진을 함께 돌리는 것이 이 프로젝트의 핵심이다 — 단어는 Cohere Transcribe 2.0,
+화자는 Amazon Transcribe가 맡는다(Cohere는 화자를 나누지 못한다). Claude Opus 5.5가 둘을 대조해
+단어와 화자를 고치고, 화자마다 고객 쪽·AWS 쪽을 판정한 뒤 노트를 만든다. GPU 서버가 꺼져 있거나
+실패하면 Transcribe만으로 노트를 만든다.
 
 ---
 
@@ -43,14 +46,19 @@
 - 녹음 시각은 파일 내부 메타데이터(mp4 `mvhd`)에서 읽는다. 파일 mtime은 복사 시각이라 쓰지 않는다.
 
 **전사와 노트**
-- 화자 분리(NVIDIA Nemotron 3 Diarization, 최대 8명)와 발언 시각. GPU 서버 없이는 Transcribe(최대 10명).
+- 화자 분리는 Transcribe(최대 10명), 단어와 발언 시각은 Cohere Transcribe 2.0. Opus 5.5가 문맥을 보고
+  화자를 한 번 더 정리한다 — 한 줄에 섞인 질문과 대답을 나누고, 끊긴 문장을 잇고, 맞장구를 떼어 낸다.
+  Transcribe가 찾은 화자 안에서만 고치고 새 화자를 만들지 않는다.
 - 두 엔진의 전사문을 Opus 5.5가 대조해 오인식을 보정한다. 영어 기술 용어를 원문 표기로 복원하는
   것이 실제로 가장 큰 차이다 — 아래 [측정 결과](#측정-결과) 참고.
 - 노트는 `요약 / 논의사항 / 결정사항 / 액션아이템(담당·기한) / 후속 확인 필요` 형식. 제목은
   모델이 캘린더 일정용으로 30자 이내로 만든다.
 - 노트는 노션 스타일 WYSIWYG 편집기로 수정한다. 마크다운 문법이 화면에 보이지 않는다.
-- 전사문은 카카오톡 같은 말풍선 UI. 화자별 색·아바타, 연속 발언 묶기.
-- 화자 라벨(`spk_0`)에 실제 이름을 지정하면 전사문과 노트에 반영된다.
+- 전사문은 카카오톡 같은 말풍선 UI. 화자별 색·아바타, 연속 발언 묶기. **왼쪽은 고객 쪽, 오른쪽은
+  AWS 쪽 화자**다. Opus 5.5가 전사문 전체를 읽고 화자마다 판정한다. 근거가 약하면 「모름」으로 두고
+  왼쪽에 놓는다. AWS 사람끼리 한 회의는 모두 오른쪽이다.
+- 화자 라벨(`spk_0`)에 실제 이름을 지정하면 전사문과 노트에 반영된다. 소속(고객/AWS/모름)도 같은
+  곳에서 고친다. 손으로 고친 소속은 노트를 다시 만들어도 그대로다.
 
 **회의 검색**
 - 왼쪽 검색창 하나로 제목·노트·전사문 전체를 찾는다. 단어 검색과 의미 검색을 함께 한다.
@@ -135,7 +143,7 @@
 - **미팅노트 / 전사문** 탭으로 전환.
 - **노트 수정** — WYSIWYG 편집기가 열린다. `/`를 입력하면 제목·목록·표를 삽입할 수 있다.
 - **노트 재생성** — 전사문에서 노트를 다시 만든다. 직접 수정한 노트가 있으면 경고한다.
-- **화자 이름 지정** — `spk_0` 같은 라벨에 실제 이름을 넣는다.
+- **화자 이름 지정** — `spk_0` 같은 라벨에 실제 이름을 넣고, 소속(고객/AWS/모름)을 고른다.
 - **공유 범위 변경** — 팀 배지 옆 버튼. 본인이 속한 팀만 선택할 수 있다.
 - **공유 범위로 보기** — 왼쪽 목록의 각 회의는 공유 범위(팀, 나만 보기)마다 색 띠와 이름표를
   단다. 검색창 아래 드롭다운으로 한 범위만 골라 보고, 옆의 **색상**으로 범위별 색을 바꾼다. 색은
@@ -268,10 +276,11 @@ AI 에이전트 ──HTTPS──────────────┘─ /mcp
           ▼
    TranscribeCompleteFn ── 화자별 대화문 생성 → RefineFn 호출
           ▼
-   RefineFn ── SSM SendCommand → GPU 서버에서 NVIDIA Nemotron 전사 (화자 분리 포함)
+   RefineFn ── SSM SendCommand → GPU 서버에서 Cohere Transcribe 2.0 전사 (단어 + 단어별 시각)
           │ S3 → EventBridge (qwen-transcripts/*.turns.json, 실패 시 *.failed 도착)
           ▼
-   SummarizeFn ── Opus 5.5 가 NVIDIA 전사문을 Transcribe 와 대조해 보정 + 노트 → DONE
+   SummarizeFn ── Cohere 단어 + Transcribe 화자(시각으로 맞춤) → Opus 5.5 가 Transcribe 와 대조해
+                  단어·화자 보정 → 화자별 고객/AWS 판정 + 노트 → DONE
           │ 비동기 호출
           ▼
    ExtractGraphFn ── Opus 5.5 가 대상·관계·근거 추출 → 온톨로지·원문 대조 → GraphFn(put)
@@ -360,7 +369,7 @@ JSON이 수백 KB로 DynamoDB 400KB 항목 한계를 넘는다.
 | Lambda Web Function | MCP 서버 1개 · nodejs24.x · 초당 100요청 상한 · 실행 환경 최대 2개 |
 | Transcribe | batch, `ko-KR`, `ShowSpeakerLabels`, 최대 10명 |
 | Bedrock | `global.anthropic.claude-opus-5-5` (Converse API). 보정은 effort `low`, 노트는 `high` |
-| GPU 서버 | g5.xlarge (A10G 22GB) 1대 상주, NVIDIA Nemotron 3.5 ASR + Nemotron 3 Diarization (NeMo) |
+| GPU 서버 | g5.xlarge (A10G 22GB) 1대 상주, Cohere Transcribe 2.0 (transformers). NVIDIA Nemotron도 설치돼 있어 `GPU_ENGINE=nemotron`으로 되돌릴 수 있다 |
 | EventBridge | 규칙 4개(업로드, Transcribe 완료, GPU 전사문·실패 표식 도착, 리퍼 10분) |
 | Neptune | Database 1.5.0.1, db.t4g.medium 1대, IAM 인증, 저장 암호화, 삭제 보호, 백업 7일 |
 | VPC | 그래프 전용. isolated 서브넷 2개(AZ 2개), NAT·IGW 없음 |
@@ -373,7 +382,7 @@ JSON이 수백 KB로 DynamoDB 400KB 항목 한계를 넘는다.
 | `IngestFn` | 1024MB | 60s | mvhd 파싱, Transcribe 시작 |
 | `TranscribeCompleteFn` | 1024MB | 120s | 화자별 대화문 생성 |
 | `RefineFn` | 256MB | 60s | GPU 서버에 SSM 명령 전달만 |
-| `SummarizeFn` | 512MB | 900s | Opus 5.5 보정 + 노트 생성 |
+| `SummarizeFn` | 512MB | 900s | 단어·화자 맞춤, Opus 5.5 보정·소속 판정 + 노트 생성 |
 | `ReaperFn` | 512MB | 300s | 멈춘 미팅 복구 |
 | `ExtractGraphFn` | 512MB | 900s | 관계 추출, 검증, 그래프 기록 (재시도 없음 — 실패는 `graphStatus: FAILED`) |
 | `GraphFn` | 512MB | 60s | Neptune에 닿는 유일한 함수. 쓰기·지우기·읽을 회의만 묶어 읽기 |
@@ -426,12 +435,12 @@ $1 안팎이다(추정). 대신 한동안 안 쓰다가 하는 첫 검색은 느
 
 | 모델 | 가중치 | Zeroth 200 | FLEURS 136 | FLEURS 200 전체 |
 |---|---|---|---|---|
-| Cohere Transcribe 2.0 (2B) | 공개, Apache 2.0 | 3.76% | **0.70%** | **3.63%** |
+| Cohere Transcribe 2.0 (2B) — 지금 GPU 엔진 | 공개, Apache 2.0 | 3.76% | **0.70%** | **3.63%** |
 | Qwen3-ASR-1.7B | 공개, Apache 2.0 | **3.64%** | 1.17% | 4.18% |
 | Cohere Transcribe 2.0 nano (0.45B) | 공개, Apache 2.0 | 4.31% | 1.23% | 4.06% |
 | AWS Transcribe | 관리형 API | 4.34% | 1.06% | 4.09% |
 | Whisper large-v3-turbo | 공개, MIT | 4.43% | 1.25% | 4.30% |
-| NVIDIA Nemotron 3.5 ASR (0.6B) — 지금 GPU 엔진 | 공개 | 5.02% | 3.41% | 7.68% |
+| NVIDIA Nemotron 3.5 ASR (0.6B) — 이전 GPU 엔진 | 공개 | 5.02% | 3.41% | 7.68% |
 | Whisper large-v3 | 공개, MIT | 10.23% | — | — |
 
 - **Zeroth에서는 Qwen3-ASR과 Cohere 2.0이 사실상 동률**이다(차이 0.12%p, 95% 구간 −0.29~+0.56).
@@ -457,9 +466,11 @@ $1 안팎이다(추정). 대신 한동안 안 쓰다가 하는 첫 검색은 느
 
 - 판정자 없이 엔진끼리 비교해도 Cohere가 Qwen·Transcribe 모두와 가장 가깝다(서로 간 CER 15.5%, 15.0%;
   Qwen–Transcribe는 21.5%, Nemotron은 셋 모두와 28~33%).
-- Nemotron은 영어 용어를 한글 소리로 적는다(5건 전사문 43,972자 중 영문자 88자). 지금 파이프라인이
-  Transcribe 대조와 Opus 보정으로 영어 용어를 되살려야 했던 이유다.
+- Nemotron은 영어 용어를 한글 소리로 적는다(5건 전사문 43,972자 중 영문자 88자). Nemotron을 쓰던
+  파이프라인이 Transcribe 대조와 Opus 보정으로 영어 용어를 되살려야 했던 이유다.
 - Cohere는 한 회의에서 맞장구 "예."를 189번 반복하는 환각이 한 번 나왔다. 다른 엔진에는 없었다.
+  그래서 GPU 서버의 `gpu/cohere_run.py`가 같은 단어가 3번 넘게 이어지면 3번만 남긴다.
+- 이 결과로 2026-12에 GPU 엔진을 Nemotron에서 Cohere로 바꿨다. 화자는 Transcribe가 나눈다.
 - 스크립트: `scripts/meeting-asr-compare.py`(이 Mac) + `scripts/meeting-asr-server.py`(GPU 서버).
   회의 내용은 `output/meeting-compare/`에만 남고, `listen.html`에서 구간을 들으며 확인할 수 있다.
 
@@ -521,13 +532,35 @@ Transcribe만 쓰면 같은 단어를 `배드락`과 `베드락`으로 섞어 �
 겹침이 없고 화자마다 녹음 환경이 달라, 한 마이크로 녹음한 실제 회의보다 쉬운 조건이다.
 
 이 측정 뒤 정밀 전사 엔진을 Qwen3-ASR에서 NVIDIA 결합 파이프라인으로 교체했다(2026-10). 화자와
-단어가 한 엔진에서 함께 나온다. 단어는 NVIDIA를 기준으로 하되 Transcribe와 다르면 Opus 5.5가
-문맥에 맞는 쪽을 고르고, NVIDIA가 놓친 발언은 Transcribe에서 되살린다.
+단어가 한 엔진에서 함께 나왔다. 2026-12에는 단어를 Cohere Transcribe 2.0으로 바꾸면서(위
+[우리 회의 5건](#우리-회의-5건-872분-정답-전사문-없음)) 화자를 다시 Transcribe에 맡겼다. Cohere는
+화자를 나누지 못하고, 위 표에서 Transcribe가 5명 이상 대화에 더 강했다.
 
 실제 회의 3건(23~68분)에는 화자 정답이 없어 정확도 대신 일치도를 봤다. 두 시스템이 모두 한
 사람의 목소리를 들은 구간의 94~96%에서 같은 화자로 판정했다. Nemotron은 회의마다 화자를 한두
 명 더 찾았는데, 모두 발화 시간의 1~3%짜리였다. 진짜 짧게 말한 사람인지 한 화자가 쪼개진
 것인지는 정답 없이 가릴 수 없다.
+
+### Cohere 단어 + Transcribe 화자 — 실제 회의 3건 미리 돌려 보기
+
+운영에 넣기 전에 실제 회의 3건(7·21·42분)을 지금 파이프라인 그대로 돌려 보고, 결과는 이 Mac에만
+저장했다(회의 데이터는 건드리지 않음). 회의마다 두 번씩 돌렸다.
+
+| | 7분 | 21분 | 42분 |
+|---|---|---|---|
+| 화자 줄 수 (시각으로 맞춘 직후 → Opus 정리 후) | 28 → 43, 43 | 151 → 235, 240 | 123 → 153, 157 |
+| 글자 수 비율 (정리 후 ÷ 정리 전) | ×0.986, ×0.983 | ×0.960, ×0.960 | ×0.997, ×1.001 |
+| 5분 구간별 글자 수 변화 중 가장 큰 것 (두 번 중 큰 값) | 2.4% | 6.0% | 1.8% |
+| 같은 문장이 두 번 들어간 줄 | 0 | 0 | 0 |
+| 고객/AWS 판정 (두 번 모두 같음) | 전원 AWS | 고객 1 · AWS 2 | 전원 AWS |
+| Opus 정리 + 판정에 걸린 시간 | 30초 | 65~66초 | 91~92초 |
+
+- 줄이 늘어난 것은 Opus가 한 줄에 섞인 질문과 대답, 맞장구를 나눴기 때문이다. 글자 수는 거의 그대로라
+  내용을 빼거나 지어내지 않았다고 본다. 21분 회의의 ×0.960은 Cohere가 반복한 맞장구를 지운 몫이 크다.
+- 판정은 Claude가 전사문을 따로 읽고 내린 판단과 같았다. 정답 데이터가 있는 것은 아니다. AWS 사람끼리
+  한 두 회의는 전원 AWS로 나왔다.
+- 3건뿐이다. 판정이 어려운 회의(고객이 자기소개를 하지 않는 회의, 파트너사가 낀 회의)는 아직 재보지 않았다.
+- 스크립트: `api/test/pipeline-preview.manual.ts`(읽기만 하고 로컬 폴더에 쓴다).
 
 측정 스크립트: `scripts/ko-asr-bench.py`(위 표: 두 공개셋, 엔진 전부 — Nemotron만
 `scripts/nemotron-eval.py fleurs`로 GPU 서버에서), `scripts/stt-compare.py`(회의 녹음 비교),
@@ -650,9 +683,16 @@ npx esbuild api/test/graph.manual.ts --bundle --platform=node --format=cjs \
   긴 회의는 데스크톱이 안전하다.
 - **브라우저·프로필마다 로컬 녹음이 따로다.** Chrome에서 녹음한 것은 Safari에서 보이지 않는다.
   "브라우저 데이터 삭제"는 업로드 전 녹음을 지운다.
-- **5명 이상 회의는 화자 구분이 틀리기 쉽다.** NVIDIA Nemotron 3 Diarization은 한국어 합성
-  대화에서 5~6명일 때 DER 10.5%였다(Transcribe 3.8%). 2~4명에서는 3.7%로 Transcribe와 같다
-  ([측정 결과](#화자-분리--nvidia-nemotron-3-diarization과-비교)). 최대 8명까지만 구분한다.
+- **화자 구분은 Transcribe가 한다.** 한국어 합성 대화에서 DER 3.8%였지만
+  ([측정 결과](#화자-분리--nvidia-nemotron-3-diarization과-비교)), 한 마이크로 녹음한 실제 회의는 더
+  어렵다. Opus가 문맥을 보고 줄을 다시 나누지만, Transcribe가 한 사람을 둘로 쪼갰거나 두 사람을 하나로
+  묶은 것은 되돌리지 못한다. 최대 10명.
+- **고객/AWS 판정은 대화 내용만 보고 한다.** 자기소개나 회사 이야기가 없으면 「모름」이 되고 왼쪽에
+  놓인다. 「화자 이름 지정」에서 고치면 그 값이 계속 쓰인다.
+- **엔진을 바꾸기 전 회의는 그대로다.** 2026-12 이전 회의의 전사문은 Nemotron(더 오래된 것은 Qwen3-ASR) 기준이다. 「노트 재생성」을
+  하면 소속 판정은 새로 붙지만 단어는 바뀌지 않는다. Cohere로 다시 받아 적으려면 GPU 전사부터 다시 돌려야 한다.
+- **Transcribe 원본은 30일 뒤 지워진다.** 그 뒤 노트를 다시 만들면 화자 경계를 Transcribe의 대화문(발언
+  단위)에서 가져온다. 단어 단위보다 거칠다.
 - **8시간이 넘는 녹음은 전사되지 않는다.** Transcribe 배치의 최대 길이가 28,800초다. 정지를
   잊은 17.5시간짜리 녹음이 `Internal Failure`로 실패한 적이 있다(한도 초과로 추정).
 - **Bedrock 과부하 시 노트 생성이 실패할 수 있다.** `ServiceUnavailableException`은 재시도하지만
