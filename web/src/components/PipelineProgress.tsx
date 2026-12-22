@@ -22,9 +22,9 @@ const STAGES = [
 
 const HINTS: Record<string, string> = {
   upload: '녹음 파일을 서버로 보내는 중입니다.',
-  transcribe: 'Amazon Transcribe가 전사하고 있습니다.',
-  refine: 'NVIDIA Nemotron이 화자를 구분하며 다시 전사하고 있습니다.',
-  note: '두 전사문을 대조해 보정하고 미팅노트를 작성하고 있습니다.',
+  transcribe: 'Amazon Transcribe가 전사하고 화자를 나누고 있습니다.',
+  refine: 'Cohere Transcribe가 단어를 다시 받아 적고 있습니다.',
+  note: '두 전사문을 대조해 단어와 화자를 정리하고 미팅노트를 작성하고 있습니다.',
 };
 
 export function PipelineProgress({ status }: { status: MeetingSummary['status'] }) {
