@@ -410,6 +410,10 @@ aws ec2 stop-instances  --instance-ids <id> --region us-east-1
 aws ec2 start-instances --instance-ids <id> --region us-east-1
 ```
 
+GPU 서버가 SSM·S3에 닿는 VPC 엔드포인트 2개가 월 $15쯤 더 든다(인터페이스 $0.01/시간 × 2, us-east-1
+표시 가격). 이 계정은 인터넷 게이트웨이로 나가는 길이 보안 설정으로 막혀 있어서 필요하다
+([docs/INFRASTRUCTURE.md](docs/INFRASTRUCTURE.md) 4절).
+
 **Neptune도 고정비다.** db.t4g.medium $0.093/시간 × 730시간 ≈ 월 $68, 여기에 저장 GB당 월 $0.10과
 I/O 요청 100만 건당 $0.20이 붙는다(us-east-1 표시 가격). 회의 4건을 넣었을 때 트리플이 1,190개였으니
 회의 수백 건까지는 저장·I/O 비용이 인스턴스 비용에 비해 무시할 만하다(추정).

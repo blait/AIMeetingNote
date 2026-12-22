@@ -100,6 +100,47 @@ aws ec2 run-instances --region us-east-1 \
 이전 엔진(vLLM 환경 9.7GB + 모델 4.4GB)도 되돌릴 때를 위해 남겨 두었다. gp3 볼륨은 운영 중에
 늘릴 수 있다(`aws ec2 modify-volume` → `growpart` → `resize2fs`, 재부팅 없음).
 
+### 인터넷 없이 AWS에 닿게 하기 (VPC 엔드포인트)
+
+**이 계정은 VPC 퍼블릭 액세스 차단(`block-ingress`)이 켜져 있다.** 2026-12-22 03:02(KST)에 Amazon 보안
+자동화가 켰다. 이 설정에서는 NAT 게이트웨이를 거치지 않고 인터넷 게이트웨이로 나가는 서버가 응답을 받지
+못한다. 서버의 SSM 에이전트가 끊기고, RefineFn이 보낸 명령은 `Undeliverable`로 실패한다. 그래서 서버가
+쓰는 AWS 서비스는 VPC 안의 통로로 닿게 한다.
+
+| 통로 | 종류 | 쓰는 곳 |
+|---|---|---|
+| `com.amazonaws.us-east-1.ssm` | 인터페이스, 프라이빗 DNS | SSM 등록, 명령 받기 |
+| `com.amazonaws.us-east-1.ssmmessages` | 인터페이스, 프라이빗 DNS | 명령 채널, 세션 |
+| `com.amazonaws.us-east-1.s3` | 게이트웨이(기본 라우트 테이블) | 오디오 읽기, 전사문 쓰기 |
+
+`ec2messages`는 만들지 않았다. us-east-1처럼 2024년 이전 리전에서는 SSM 에이전트 3.3.40 이상이면
+`ssmmessages`만으로 된다.
+
+```bash
+VPC=<서버의 VPC>; SUBNET=<서버의 서브넷>
+CIDR=$(aws ec2 describe-vpcs --vpc-ids $VPC --query 'Vpcs[0].CidrBlock' --output text)
+RT=$(aws ec2 describe-route-tables --filters Name=vpc-id,Values=$VPC Name=association.main,Values=true \
+  --query 'RouteTables[0].RouteTableId' --output text)
+SG=$(aws ec2 create-security-group --group-name meeting-stt-gpu-endpoints --vpc-id $VPC \
+  --description "HTTPS from the VPC to the SSM interface endpoints" --query GroupId --output text)
+aws ec2 authorize-security-group-ingress --group-id $SG --protocol tcp --port 443 --cidr $CIDR
+for S in ssm ssmmessages; do
+  aws ec2 create-vpc-endpoint --vpc-endpoint-type Interface --vpc-id $VPC \
+    --service-name com.amazonaws.us-east-1.$S --subnet-ids $SUBNET --security-group-ids $SG --private-dns-enabled
+done
+aws ec2 create-vpc-endpoint --vpc-endpoint-type Gateway --vpc-id $VPC \
+  --service-name com.amazonaws.us-east-1.s3 --route-table-ids $RT
+```
+
+- **비용:** 인터페이스 2개 × $0.01/시간 ≈ 월 $15, 처리 데이터 GB당 $0.01(us-east-1 표시 가격). 게이트웨이는 무료.
+- **같은 VPC의 다른 서버도 이 통로를 쓴다.** 프라이빗 DNS는 VPC 전체에 적용되므로, 기본 VPC에 만들면
+  그 VPC의 모든 서버가 SSM·S3에 이 통로로 닿는다. 보안 그룹을 VPC 대역의 443으로 연 것은 그래서다.
+- **서버는 여전히 인터넷에 나가지 못한다.** 전사 작업은 오프라인(`HF_HUB_OFFLINE=1`)이라 상관없지만
+  `apt`, Hugging Face 모델 받기, `uv pip install`은 안 된다. 아래 설치를 다시 해야 하면 그동안만 NAT
+  게이트웨이를 거치게 해야 한다. 새 커널도 들어오지 않으니 드라이버가 사라질 일도 줄었다.
+- 연결이 살아났는지는 `aws ssm describe-instance-information`의 `PingStatus`가 `Online`인지로 본다.
+  이번에는 통로가 준비되고 약 9분 뒤에 다시 붙었다.
+
 ### 서버 안에서 한 번만 설치
 
 지금 엔진인 Cohere는 아래 공통 준비(apt, uv, `/opt/work`) 뒤에 [7절 끝](#cohere-transcribe-20-지금-파이프라인-엔진)
@@ -487,6 +528,15 @@ keeping 1 parsed turns`가 남아 있었다.
 | 구간 경계에서 같은 말이 두 번 들어감 | 대조용 Transcribe 줄이 길어 구간 밖 내용이 끼어들었다 | Transcribe도 같은 규칙(단어 → 30·60초)으로 줄을 만들어 대조 |
 | 고객/AWS 판정이 돌릴 때마다 바뀜 | 12줄 표본, 낮은 effort | 전사문 전체(12만 자까지), effort `medium`. 두 번 돌려 같은 결과 |
 | 오래된 회의를 다시 만들 때 실패 | Transcribe 원본 JSON은 30일 뒤 지워진다(수명 주기 규칙) | 원본이 없으면 Transcribe 대화문의 발언 구간으로 화자를 붙인다 |
+
+### 보안 자동화가 인터넷을 막은 날 (2026-12-22)
+
+| 문제 | 원인 | 해결 |
+|---|---|---|
+| 회의가 GPU 단계에서 1시간 넘게 멈춤 | 03:02 보안 자동화가 VPC 퍼블릭 액세스 차단을 켰다. 서버의 SSM 에이전트가 03:01을 마지막으로 끊겼고, RefineFn의 명령은 `Undeliverable` | VPC 엔드포인트([4절](#인터넷-없이-aws에-닿게-하기-vpc-엔드포인트)) |
+| 재부팅해도 그대로 | 원인이 서버가 아니라 계정 설정이었다. 보안 그룹·NACL·라우트는 그대로였다 | 콘솔 출력의 `dial tcp …:443: i/o timeout`을 보고 CloudTrail에서 `ModifyVpcBlockPublicAccessOptions`를 찾았다 |
+| 서버가 끊겨도 RefineFn이 모름 | 인스턴스가 `running`인지만 보고 명령을 보낸다 | 아직 그대로. 70분 뒤 리퍼가 Transcribe만으로 넘긴다 |
+| 70분이 지나도 넘어가지 않음 | 회의를 「나만 보기」로 바꾸면 리퍼가 그 범위를 모른다. 리퍼는 등록된 팀만 훑는데, 공유 범위를 바꿀 때는 등록하지 않는다 | 이번엔 통로를 만든 뒤 RefineFn을 손으로 다시 불렀다. 코드 수정은 아직 |
 
 ### 그 외
 
